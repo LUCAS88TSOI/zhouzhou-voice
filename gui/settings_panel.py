@@ -13,8 +13,8 @@ SettingsPanel 是 SettingsDialog 的無框版本，可直接嵌入到任何父 W
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
-from pathlib import Path
 from typing import Any, Dict
 
 from PySide6.QtCore import Qt, QTimer, Signal, Slot
@@ -44,6 +44,7 @@ from gui.widgets.llm_benchmark_dialog import LlmBenchmarkDialog
 from gui.widgets.provider_combo import ProviderCombo, visible_provider_entries
 from gui.widgets.role_tab import RoleTab
 from gui.widgets.shortcut_input import ShortcutInput
+from gui.widgets.wheel_guard import install_wheel_guard
 from utils.config import (
     ASRConfig,
     AppConfig,
@@ -149,6 +150,10 @@ class SettingsPanel(QWidget):
         self._load_from_config(config)
         self._snapshot_baseline()
 
+        # 滾輪誤觸防護：要先撳一下先可以用滾輪改值（見 gui/widgets/wheel_guard.py）。
+        # 必須喺所有頁籤建完之後先裝 —— 遞迴掃描只覆蓋當下存在嘅控件。
+        install_wheel_guard(self)
+
         logger.debug("SettingsPanel 已建立")
 
     # ─────────────────────────────────────────────
@@ -242,6 +247,8 @@ class SettingsPanel(QWidget):
             frequency_penalty=round(self._freq_penalty_spin.value(), 1),
             presence_penalty=round(self._pres_penalty_spin.value(), 1),
             do_sample=self._do_sample_check.isChecked(),
+            thinking_depth=self._thinking_combo.currentData() or "",
+            extra_params_json=self._extra_params_edit.text().strip(),
             providers=providers,
             custom_roles=self._tab_role.get_custom_roles(),
             builtin_overrides=self._tab_role.get_builtin_overrides(),
@@ -495,14 +502,16 @@ class SettingsPanel(QWidget):
         self._max_tokens_spin.setSingleStep(128)
         param_form.addRow("Max Tokens：", self._max_tokens_spin)
 
-        # 逾時上限：夠鐘未回完就丟棄半截潤色、貼 ASR 原文（見 app/app.py）
+        # 停滯上限：連續咁耐冇輸出先算死（唔係總時長，見 llm/deadline.py）
         self._polish_timeout_spin = QSpinBox()
         self._polish_timeout_spin.setRange(3, 120)
         self._polish_timeout_spin.setSuffix(" 秒")
         self._polish_timeout_spin.setToolTip(
-            "LLM 潤色最多等幾耐。夠鐘未回完就停止潤色、直接貼未潤色原文。"
+            "LLM 連續幾耐冇任何輸出就當佢死咗，停止潤色、直接貼未潤色原文。\n"
+            "推理模型（DeepSeek-R1／V4 等）思考期一路有輸出，唔會被誤殺；\n"
+            "整次潤色另有總上限（此值 × 6，最多 300 秒）。"
         )
-        param_form.addRow("潤色逾時：", self._polish_timeout_spin)
+        param_form.addRow("潤色停滯逾時：", self._polish_timeout_spin)
 
         self._min_polish_chars_spin = QSpinBox()
         self._min_polish_chars_spin.setRange(1, 999999)
@@ -540,8 +549,59 @@ class SettingsPanel(QWidget):
         self._do_sample_check = QCheckBox("啟用隨機採樣 (do_sample)")
         param_form.addRow("", self._do_sample_check)
 
+        # B：思考深度 —— 統一成「關／低／中／高」，由 llm/thinking.py 翻譯成
+        # 該服務商識嘅參數。唔確定支援嘅服務商會自動唔送（錯唔到），實際效果
+        # 可由「預覽實際請求」睇到。
+        self._thinking_combo = QComboBox()
+        for level, label in (
+            ("", "不指定"), ("off", "關閉"), ("low", "低"),
+            ("medium", "中"), ("high", "高"),
+        ):
+            self._thinking_combo.addItem(label, userData=level)
+        self._thinking_combo.setToolTip(
+            "思考深度：程式自動翻譯成該服務商識嘅參數。\n"
+            "唔確定支援嘅服務商會自動唔送，唔會出錯；\n"
+            "模型特別嘅模型可用「額外參數」精細控制（見下欄）。"
+        )
+        param_form.addRow("思考深度：", self._thinking_combo)
+
+        # A：額外生成參數（自由 JSON）—— 逃生門，畀用戶控制對照表未跟上嘅新模型。
+        self._extra_params_edit = QLineEdit()
+        self._extra_params_edit.setPlaceholderText(r'{"thinking_budget": 8192, "top_k": 40}')
+        self._extra_params_edit.setToolTip(
+            "額外生成參數（JSON 物件）。會直接合併入請求，可覆蓋內建參數。\n"
+            r'例：{"thinking_budget": 8192, "top_k": 40}'
+        )
+        param_form.addRow("額外參數：", self._extra_params_edit)
+
         self._stop_key_combo = ShortcutInput()
         param_form.addRow("停止鍵：", self._stop_key_combo)
+
+        # 一鍵回復生成參數預設值：penalty 之類調錯（例如負數＝鼓勵重複）
+        # 會令輸出又長又慢，用戶好難逐項記返預設係幾多。
+        self._reset_params_btn = QPushButton("恢復預設值")
+        self._reset_params_btn.setFixedWidth(110)
+        self._reset_params_btn.setToolTip(
+            "把上面所有生成參數回復原廠預設。\n"
+            "唔會影響服務商、API Key、模型同角色設定。"
+        )
+        self._reset_params_btn.clicked.connect(self._on_reset_llm_params)
+
+        # 預覽實際會送出嘅請求（遮走 API Key）＋ 邊啲參數會被服務商剝走，
+        # 先確認設定有生效先應付費。唔會真發請求（撳「發送測試」先會）。
+        self._preview_payload_btn = QPushButton("預覽實際請求")
+        self._preview_payload_btn.setFixedWidth(110)
+        self._preview_payload_btn.setToolTip(
+            "顯示將送出嘅請求（遮走 API Key）＋預判會唔會被服務商剝走嘅參數。\n"
+            "撳「發送測試」先用你真實設定真發一次。"
+        )
+        self._preview_payload_btn.clicked.connect(self._on_preview_llm_payload)
+
+        reset_row = QHBoxLayout()
+        reset_row.addStretch()
+        reset_row.addWidget(self._preview_payload_btn)
+        reset_row.addWidget(self._reset_params_btn)
+        param_form.addRow(reset_row)
 
         layout.addWidget(param_group)
 
@@ -804,6 +864,9 @@ class SettingsPanel(QWidget):
         self._pres_penalty_spin.setValue(llm.presence_penalty)
         self._do_sample_check.setChecked(llm.do_sample)
         self._stop_key_combo.set_key(llm.stop_key)
+        idx = self._thinking_combo.findData(llm.thinking_depth)
+        self._thinking_combo.setCurrentIndex(max(0, idx))
+        self._extra_params_edit.setText(llm.extra_params_json)
 
         self._sync_provider_fields(llm.active_provider)
 
@@ -1145,6 +1208,49 @@ class SettingsPanel(QWidget):
         self._provider_cache_store.pop(key, None)
         logger.info("已重置供應商: %s", key)
 
+    @staticmethod
+    def _default_llm_params() -> dict:
+        """生成參數嘅原廠預設值（直接由 LLMConfig 攞，唔好手抄一份會 drift）。
+
+        刻意只包生成參數 —— 服務商、API Key、模型、角色唔喺內，重置參數
+        唔應該順手清走用戶嘅 Key。
+        """
+        from utils.config import LLMConfig
+
+        fresh = LLMConfig()
+        return {
+            key: getattr(fresh, key)
+            for key in (
+                "temperature", "max_tokens", "top_p", "frequency_penalty",
+                "presence_penalty", "do_sample", "polish_timeout",
+                "min_polish_chars", "thinking_depth", "extra_params_json",
+            )
+        }
+
+    def _on_reset_llm_params(self) -> None:
+        """一鍵把生成參數回復預設（唔碰服務商／Key／模型／角色）。"""
+        from PySide6.QtWidgets import QMessageBox
+
+        if QMessageBox.question(
+            self, "確認重置",
+            "確定把所有生成參數回復預設值？\n（服務商、API Key、模型、角色唔會受影響）",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+
+        d = self._default_llm_params()
+        self._temperature_spin.setValue(d["temperature"])
+        self._max_tokens_spin.setValue(d["max_tokens"])
+        self._top_p_spin.setValue(d["top_p"])
+        self._freq_penalty_spin.setValue(d["frequency_penalty"])
+        self._pres_penalty_spin.setValue(d["presence_penalty"])
+        self._do_sample_check.setChecked(d["do_sample"])
+        self._polish_timeout_spin.setValue(int(d["polish_timeout"]))
+        self._min_polish_chars_spin.setValue(d["min_polish_chars"])
+        thinking_idx = self._thinking_combo.findData(d["thinking_depth"])
+        self._thinking_combo.setCurrentIndex(max(0, thinking_idx))
+        self._extra_params_edit.setText(d["extra_params_json"])
+        logger.info("生成參數已回復預設值")
+
     def _on_delete_model_history(self) -> None:
         """刪除當前選中的模型歷史記錄（只更新 UI，不修改 live config）。"""
         idx = self._model_input.currentIndex()
@@ -1163,6 +1269,89 @@ class SettingsPanel(QWidget):
     def _on_api_key_changed(self) -> None:
         """API Key 輸入變更時更新狀態（已停用內建額度）。"""
         pass  # 內建免費額度已停用，無需特殊處理
+
+    def _preview_llm_fields(self) -> LLMConfig:
+        """由當前 UI 讀出生成參數（唔含服務商／Key／模型，preview 用）。"""
+        from utils.config import LLMConfig
+
+        return LLMConfig(
+            temperature=round(self._temperature_spin.value(), 1),
+            max_tokens=self._max_tokens_spin.value(),
+            top_p=round(self._top_p_spin.value(), 2),
+            frequency_penalty=round(self._freq_penalty_spin.value(), 1),
+            presence_penalty=round(self._pres_penalty_spin.value(), 1),
+            do_sample=self._do_sample_check.isChecked(),
+            thinking_depth=self._thinking_combo.currentData() or "",
+            extra_params_json=self._extra_params_edit.text().strip(),
+        )
+
+    def _make_send_test(self, llm: LLMConfig, provider_key: str,
+                        provider_name: str, model: str):
+        """建立「發送測試」callback：用當前 UI 設定真發一次串流。"""
+        from llm.client import LLMClient
+        from llm.provider import ProviderInfo
+        from llm.thinking import translate_thinking
+        from utils.config import parse_extra_params
+
+        api_url = self._api_url_input.text().strip()
+        api_key = self._api_key_input.text().strip()
+        if not api_url or not api_key or not model:
+            return None
+
+        thinking = translate_thinking(provider_key, model, llm.thinking_depth)
+        extra = parse_extra_params(llm.extra_params_json)
+
+        def do():
+            provider = ProviderInfo(
+                key=provider_key, name=provider_name,
+                api_url=api_url, api_key=api_key,
+                model=model, enabled=True,
+            )
+            client = LLMClient(
+                provider, temperature=llm.temperature, max_tokens=llm.max_tokens,
+                top_p=llm.top_p, frequency_penalty=llm.frequency_penalty,
+                presence_penalty=llm.presence_penalty, do_sample=llm.do_sample,
+                thinking_params=thinking.params, extra_params=extra,
+            )
+            meta: dict[str, Any] = {}
+            t0 = time.monotonic()
+            gen, warnings = client.chat_with_warnings(
+                [{"role": "user", "content": "點解天係藍嘅？請用繁體中文答。"}],
+                stream=True, meta=meta,
+            )
+            for _ in gen:
+                pass  # 耗盡串流，meta 才填充完（含 reasoning_chars）
+            elapsed = time.monotonic() - t0
+            return {
+                "status": 200,
+                "thinking_chars": meta.get("reasoning_chars", 0),
+                "elapsed": elapsed,
+                "warnings": list(warnings),
+            }
+
+        return do
+
+    def _on_preview_llm_payload(self) -> None:
+        """預覽實際會送出嘅請求（遮 Key）＋ 可選真發確認設定有生效。"""
+        from PySide6.QtWidgets import QMessageBox
+
+        from gui.widgets.llm_inspector import LLMInspectorDialog, build_summary
+
+        llm = self._preview_llm_fields()
+        provider_key = self._provider_combo.get_provider_key()
+        provider_name = (
+            self._config.llm.providers.get(provider_key, {}).get("name")
+            or provider_key
+        )
+        model = self._model_input.currentText().strip()
+        if not model:
+            QMessageBox.warning(self, "預覽請求", "請先輸入模型名稱。")
+            return
+        summary = build_summary(llm, provider_key, provider_name, model)
+        dlg = LLMInspectorDialog(
+            summary, send_test=self._make_send_test(llm, provider_key, provider_name, model),
+        )
+        dlg.exec()
 
     def _on_test_connection(self) -> None:
         """用當前 UI 中的設定測試 LLM API 連接。"""
@@ -1293,6 +1482,23 @@ class SettingsPanel(QWidget):
     #  重新潤色服務商切換
     # ─────────────────────────────────────────────
 
+    @staticmethod
+    def _resolve_repolish_model(llm, provider_key: str) -> str:
+        """重新潤色模型欄應該顯示咩。
+
+        揀返**同一個**服務商時要保留用戶為重新潤色揀嘅模型 —— 舊碼一律灌
+        `provider["model"]`（主服務商模型），下拉一重建就蓋咗用戶設定，之後撳
+        OK 靜默寫入 config（用戶回報「同我設定嘅有出入」，DEVLOG 2026-08-23）。
+        真係換咗第二個服務商，先用該服務商嘅預設模型。
+        """
+        if not provider_key:
+            return ""
+        if provider_key == getattr(llm, "repolish_provider", ""):
+            saved = getattr(llm, "repolish_model", "") or ""
+            if saved:
+                return saved
+        return llm.providers.get(provider_key, {}).get("model", "") or ""
+
     def _on_repolish_provider_index_changed(self, index: int) -> None:
         """切換重新潤色服務商時，更新字段可見性和值。"""
         provider_key = self._repolish_provider_combo.itemData(index) or ""
@@ -1312,5 +1518,5 @@ class SettingsPanel(QWidget):
             self._populate_model_combo(
                 self._repolish_model_input, provider_key,
                 list(provider.get("model_history", [])),
-                provider.get("model", ""),
+                self._resolve_repolish_model(self._config.llm, provider_key),
             )

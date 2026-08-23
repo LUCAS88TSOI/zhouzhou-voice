@@ -94,7 +94,9 @@ def test_try_llm_polish_enforces_timeout_by_default():
     assert proc.kwargs.get("should_stop") is not None, (
         "預設呼叫冇傳 should_stop：keep-alive 心跳會令呢條路徑永遠卡死"
     )
-    assert proc.kwargs.get("request_timeout") == app._config.llm.polish_timeout
+    # v3.9.8：request_timeout 係 socket read timeout，唔再等於潤色預算
+    # （推理模型首字延遲 >polish_timeout 就會被誤判成「網路連線失敗」）。
+    assert proc.kwargs["request_timeout"] >= app._POLISH_MIN_READ_TIMEOUT
 
 
 def test_try_llm_polish_scales_timeout_for_batch_paths():
@@ -104,8 +106,12 @@ def test_try_llm_polish_scales_timeout_for_batch_paths():
 
     app._try_llm_polish("長逐字稿", llm_processor=proc, timeout_scale=6.0)
 
-    assert proc.kwargs["request_timeout"] == app._config.llm.polish_timeout * 6.0
-    assert proc.kwargs["should_stop"] is not None
+    scaled = app._polish_timeout_for("長逐字稿", 6.0)
+    assert scaled > app._polish_timeout_for("長逐字稿"), "批次路徑冇放寬預算"
+    assert scaled <= app._POLISH_TIMEOUT_MAX, "批次路徑都要有絕對上限"
+    stop = proc.kwargs["should_stop"]
+    assert stop is not None
+    assert stop.total_seconds == scaled
 
 
 def test_repolish_call_site_passes_timeout():
@@ -257,7 +263,9 @@ def test_long_text_gets_bigger_budget_than_short_text():
     short = app._polish_timeout_for("你好")
     long = app._polish_timeout_for("字" * 2000)
 
-    assert short == app._config.llm.polish_timeout
+    assert short == (
+        app._config.llm.polish_timeout * app._POLISH_TOTAL_FACTOR
+    ), "總時長預算要闊過停滯容忍，否則推理模型思考完就已經爆錶"
     assert long > short, "長文本仍然只得設定值嘅預算，必定逾時"
     assert long <= app._POLISH_TIMEOUT_MAX, "預算冇絕對上限"
 

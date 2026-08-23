@@ -228,9 +228,34 @@ class TestU14ReportsWhoActuallyAnswered:
             lambda method, *args: sent.append(args[0][1] if args else ""),
         )
 
-        a._notify_provider_switch("beta")
+        from llm.processor import LLMResult
+
+        a._notify_actual_llm(LLMResult(used_provider="beta"))
 
         assert sent and "beta" in sent[0]
+
+    def test_app_warns_when_model_differs_from_setting(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """同一個服務商換咗模型一樣要報 —— 設定頁曾經會靜默改寫（2026-08-23）。"""
+        from llm.processor import LLMResult
+        from app.app import VoiceApp
+
+        a = VoiceApp.__new__(VoiceApp)
+        a._config = _config()
+        sent: list[str] = []
+        monkeypatch.setattr(
+            a, "_invoke_gui",
+            lambda method, *args: sent.append(args[0][1] if args else ""),
+        )
+
+        a._notify_actual_llm(
+            LLMResult(used_provider="alpha", used_model="實際模型"),
+            expect_provider="alpha",
+            expect_model="設定模型",
+        )
+
+        assert sent and "實際模型" in sent[0] and "設定模型" in sent[0]
 
 
 class TestU14ActiveProviderDoesNotSwapSilently:

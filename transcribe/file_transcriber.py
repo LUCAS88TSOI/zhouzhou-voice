@@ -20,7 +20,6 @@
 from __future__ import annotations
 
 import dataclasses
-import json
 import re
 import shutil
 import subprocess
@@ -31,6 +30,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
+from llm.deadline import PolishDeadline
 from utils.logger import get_logger
 
 logger = get_logger("file_transcriber")
@@ -49,6 +49,8 @@ DEFAULT_SEG_OVERLAP = 4        # 重疊 4 秒
 # LLM 跨段潤色滑動窗口大小：每段送 LLM 時，前綴包含最近 N 段的
 # (原始識別 / 潤色結果) 對照，讓術語、人名、語氣保持跨段一致。
 _LLM_CONTEXT_WINDOW = 2
+# 逐段潤色嘅 socket read timeout 地板（見 llm/deadline.py）
+_MIN_READ_TIMEOUT = 30.0
 
 # ─── 重疊區模糊去重參數 ───────────────────────────────────
 # 精確前後綴比對失敗時的相似度門檻。前後兩段的重疊區本來就是同一段音訊，
@@ -569,6 +571,7 @@ def polish_transcription_with_context(
     role,
     on_chunk_start: Optional[Callable[[int, int], None]] = None,
     request_timeout: Optional[float] = None,
+    stall_timeout: Optional[float] = None,
 ) -> List[str]:
     """
     對多段轉錄文本做 LLM 潤色，段間以滑動窗口（N=2）注入上下文。
@@ -586,10 +589,13 @@ def polish_transcription_with_context(
         llm_processor:   `llm.processor.LLMProcessor` 實例
         role:            `llm.processor.RoleConfig` 角色配置
         on_chunk_start:  每段開始時回調 (index, total)，用於進度條
-        request_timeout: 每段的逾時上限（秒）。每段各自計時 —— 共用一個全域
-                         截止時間會令後面段被前面段的耗時誤殺。None 代表不
-                         設限（僅測試／舊呼叫端用；正式路徑一律傳值，否則
+        request_timeout: 每段的**總時長**上限（秒）。每段各自計時 —— 共用一個
+                         全域截止時間會令後面段被前面段的耗時誤殺。None 代表
+                         不設限（僅測試／舊呼叫端用；正式路徑一律傳值，否則
                          服務商送 keep-alive 心跳時整個轉譯會永遠卡住）。
+        stall_timeout:   每段的**停滯**上限（秒）：連續咁耐冇任何 delta 就
+                         中止。推理模型思考期會持續送 reasoning_content，
+                         唔會誤殺。None 表示只用總時長上限。
 
     Returns:
         與 chunks 等長的潤色結果列表；失敗段保留原文。
@@ -623,18 +629,22 @@ def polish_transcription_with_context(
 
         # 每段各自計時：共用全域截止時間會令後面段被前面段耗時誤殺
         should_stop = None
+        read_timeout = request_timeout
         if request_timeout and request_timeout > 0:
-            chunk_deadline = time.monotonic() + request_timeout
-            should_stop = (
-                lambda deadline=chunk_deadline: time.monotonic() >= deadline
+            stall = stall_timeout if stall_timeout and stall_timeout > 0 else 0.0
+            should_stop = PolishDeadline(
+                stall_seconds=stall, total_seconds=request_timeout,
             )
+            # read timeout 只兜「socket 真係死咗」，唔可以攞總預算做 socket
+            # 死線 —— 首字延遲長過預算就必定失敗（見 llm/deadline.py）。
+            read_timeout = max(stall, _MIN_READ_TIMEOUT)
 
         try:
             result = llm_processor.process(
                 text=user_text,
                 role=safe_role,
                 should_stop=should_stop,
-                request_timeout=request_timeout,
+                request_timeout=read_timeout,
             )
             # was_stopped：逾時中止，result.text 係半截潤色 —— 照收會令用戶
             # 後半段講嘅話憑空消失，必須 fallback 原文（同主管線一致）

@@ -25,6 +25,8 @@ from llm.provider import (
     get_active_provider,
     list_available_providers,
 )
+from llm.thinking import translate_thinking
+from utils.config import parse_extra_params
 from utils.logger import get_logger
 
 logger = get_logger("llm.processor")
@@ -69,6 +71,9 @@ class LLMResultStatus:
         was_processed: 是否實際送交 LLM 處理
         error:        錯誤訊息（若有）
         not_configured: 是否純粹因為「還沒設定服務商」而沒處理（非失敗）
+        elapsed_time: 本次 LLM 呼叫耗時（秒），供 UI 顯示
+        used_provider: 實際回應的服務商 key
+        used_model:    實際使用的模型名（同設定唔同時要提示用戶）
     """
 
     success: bool
@@ -76,6 +81,10 @@ class LLMResultStatus:
     was_processed: bool
     error: str = ""
     not_configured: bool = False
+    elapsed_time: float = 0.0
+    used_provider: str = ""
+    used_model: str = ""
+    reasoning_chars: int = 0
 
 
 @dataclass
@@ -94,6 +103,9 @@ class LLMResult:
         finish_reason: API 回報的結束原因
         not_configured: 是否因為根本沒有可用服務商而未處理（≠ 呼叫失敗）
         used_provider: 實際回應這次請求的服務商 key（降級後會與設定值不同）
+        used_model:    實際送出的模型名。設定頁可以靜默改寫重新潤色模型
+                       （見 DEVLOG 2026-08-23），只報 provider 唔夠 —— 同一個
+                       服務商換咗模型，用戶一樣係「同我設定嘅有出入」。
     """
 
     text: str = ""
@@ -106,6 +118,8 @@ class LLMResult:
     finish_reason: str = ""
     not_configured: bool = False
     used_provider: str = ""
+    used_model: str = ""
+    reasoning_chars: int = 0
 
 
 # ─── 常數 ──────────────────────────────────────────────────
@@ -146,6 +160,9 @@ def compute_max_tokens(configured: int, text: str) -> int:
 _FAILOVER_ERROR_MARKERS: tuple[str, ...] = (
     "401", "403", "429", "API Key", "權限不足", "配額",
     "網路連線失敗", "連線逾時", "伺服器錯誤", "HTTP 5",
+    # 服務商 read timeout（llm.client._slow_provider_msg）：以前呢個 case
+    # 報「網路連線失敗」順帶命中降級，改咗人話訊息後要明碼保留。
+    "未開始回應",
 )
 # key 永久失效 → 加入 session 黑名單長期跳過（429/網路屬暫時，不列入）
 _PERMANENT_FAILURE_MARKERS: tuple[str, ...] = (
@@ -288,6 +305,8 @@ class LLMProcessor:
         )
         if not result.used_provider and provider_snapshot is not None:
             result.used_provider = provider_snapshot.key
+        if not result.used_model and provider_snapshot is not None:
+            result.used_model = provider_snapshot.model
 
         # A1：運行時自動降級 — auth/quota/網路類錯誤 → 試其他可用 provider。
         # 修復 provider.py 盲點：非空但失效的 key (is_available=True) 唔會喺
@@ -402,6 +421,19 @@ class LLMProcessor:
         }
         if timeout is not None and timeout > 0:
             kwargs["timeout"] = max(1, int(timeout))
+
+        # B：思考深度翻譯（錯唔到 —— 唔確定支援嘅服務商一律唔送參數，見
+        # llm/thinking.py）。A：額外生成參數（自由 JSON）直接合併。
+        thinking = translate_thinking(
+            provider.key, provider.model,
+            getattr(self._llm_config, "thinking_depth", ""),
+        )
+        if thinking.note:
+            logger.info("思考深度 [%s]: %s", provider.key, thinking.note)
+        kwargs["thinking_params"] = thinking.params
+        kwargs["extra_params"] = parse_extra_params(
+            getattr(self._llm_config, "extra_params_json", ""),
+        )
         return LLMClient(**kwargs)
 
     @staticmethod
@@ -473,6 +505,7 @@ class LLMProcessor:
             if not result.error and not result.was_stopped:
                 logger.info("LLM 降級成功：%s (%s)", prov.key, prov.name)
                 result.used_provider = prov.key
+                result.used_model = prov.model
                 return result
             if self._matches(result.error, _PERMANENT_FAILURE_MARKERS):
                 self._failed_providers.add(prov.key)
@@ -604,6 +637,8 @@ class LLMProcessor:
                         closer()
                     except Exception as err:
                         logger.warning("關閉串流 generator 異常: %s", err)
+
+            result.reasoning_chars = int(meta.get("reasoning_chars", 0) or 0)
 
             # 迴圈正常耗盡（無 break）但係喺 client 層因 keep-alive 逾時被中止
             if not result.was_stopped and meta.get("stopped"):

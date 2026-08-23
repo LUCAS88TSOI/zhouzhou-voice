@@ -49,19 +49,40 @@ def _safe_float(val: object, default: float, minimum: float = 0.0) -> float:
         return default
 
 
+def parse_extra_params(text: str) -> dict:
+    """把「額外生成參數」自由 JSON 字串解析成 dict。
+
+    只接受 JSON 物件（{}）。陣列／純數字／字串／壞 JSON → 回傳空 dict，並
+    記錄警告 —— 唔可以靜默吞走，亦唔可以拋錯炸咗成個潤色（A 係逃生門，
+    填錯要講聲但唔好追命）。
+    """
+    text = (text or "").strip() if isinstance(text, str) else ""
+    if not text:
+        return {}
+    try:
+        value = json.loads(text)
+    except (ValueError, TypeError) as exc:
+        logger.warning("額外參數 JSON 解析失敗: %s", exc)
+        return {}
+    if not isinstance(value, dict):
+        logger.warning("額外參數必須係 JSON 物件，收到 %s", type(value).__name__)
+        return {}
+    return value
+
+
 # ─── 預設 LLM 服務商 ──────────────────────────────────────
 
 # ─── 服務商參數支援矩陣（容錯重試用）────────────────────────
 
 PROVIDER_PARAM_SUPPORT: Dict[str, frozenset] = {
-    "openai":      frozenset({"temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty"}),
+    "openai":      frozenset({"temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty", "reasoning_effort"}),
     "deepseek":    frozenset({"temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty"}),
     "anthropic":   frozenset({"temperature", "max_tokens", "top_p"}),
     "google":      frozenset({"temperature", "max_tokens", "top_p"}),
     "zhipu":       frozenset({"temperature", "max_tokens", "top_p", "do_sample"}),
     "bigmodel":    frozenset({"temperature", "max_tokens", "top_p", "do_sample"}),
     "moonshot":    frozenset({"temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty"}),
-    "siliconflow": frozenset({"temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty"}),
+    "siliconflow": frozenset({"temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty", "enable_thinking", "thinking_budget"}),
     "groq":        frozenset({"temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty"}),
     "custom":      frozenset({"temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty", "do_sample"}),
 }
@@ -194,11 +215,19 @@ class LLMConfig:
     # 主服務商失敗時是否允許把同一份逐字稿改送其他已填 key 的服務商。
     # 預設關閉：資料離開原本指定的收件方屬於隱私決定，必須由用戶明示同意（U14）。
     allow_provider_failover: bool = False
-    # 潤色逾時上限（秒），超時直接貼原文。0 = 沿用設定頁上限（120s），
-    # 唔係真無限 —— 無限等就係卡死（見 DEVLOG 2026-08-22）。
-    # 長文本會按字數自動放寬，見 app.py:_polish_timeout_for()。
+    # 潤色「停滯」上限（秒）：連續咁耐**冇任何輸出**就放棄、直接貼原文。
+    # 唔係總時長 —— 推理模型思考期會持續送 reasoning_content，算有進度，
+    # 唔會被殺（見 llm/deadline.py、DEVLOG 2026-08-23）。總時長另有上限
+    # （停滯上限 × 6，長文本再按字數放寬，封頂 300s），見
+    # app.py:_polish_timeout_for()。0 = 沿用預設（停滯 30s）。
     polish_timeout: float = 10.0
     min_polish_chars: int = 4           # 識別文字達此字數才送 LLM 潤飾（沿用舊硬編碼 _MIN_LLM_LENGTH 預設值）
+    # B：思考深度（"off"/"low"/"medium"/"high"/"auto"），空字串 = 唔干預。
+    # 由 llm/thinking.py 翻譯成各服務商識嘅參數；唔確定支援嘅服務商一律唔送。
+    thinking_depth: str = ""
+    # A：額外生成參數（自由 JSON 字串），解析後直接合併入請求 payload，
+    # 可覆蓋內建參數 —— 逃生門，畀用戶控制對照表未跟上嘅新模型。
+    extra_params_json: str = ""
 
     def __post_init__(self) -> None:
         # frozen=True 下必須用 object.__setattr__ 繞過 setattr 限制
@@ -210,6 +239,12 @@ class LLMConfig:
         object.__setattr__(
             self, "polish_timeout", _safe_float(self.polish_timeout, 10.0, 0.0),
         )
+        # thinking_depth / extra_params_json 由手改 config.json 載入，可能係
+        # 物件／陣列／null。下游做 `.strip()`/`.lower()`，非字串會炸 LLM init。
+        if not isinstance(self.thinking_depth, str):
+            object.__setattr__(self, "thinking_depth", "")
+        if not isinstance(self.extra_params_json, str):
+            object.__setattr__(self, "extra_params_json", "")
 
 
 @dataclass(frozen=True)

@@ -134,6 +134,20 @@ class VoiceApp:
     # 統一詮釋成「用設定頁上限」，唔再係真無限。
     _POLISH_TIMEOUT_UNLIMITED: float = 120.0
 
+    # ─── 停滯上限 vs 總時長上限（2026-08-23）────────────────
+    # polish_timeout 由「總時長」重新詮釋為「停滯容忍」：連續咁耐**冇任何
+    # 輸出**先當佢死。原因：推理模型（DeepSeek-V4-Flash / V3.1-Terminus）
+    # 思考階段只送 delta.reasoning_content，一個 content chunk 都冇，舊做法
+    # 思考夠 10 秒就殺請求 —— 用戶撳右 Ctrl 重新潤色，等足 10 秒攞返未潤色
+    # 原文，睇落就係「新角色冇生效」。詳見 llm/deadline.py。
+    _POLISH_TOTAL_FACTOR: float = 6.0        # 總時長 = 停滯容忍 × 6
+    _POLISH_STALL_MIN: float = 5.0           # 停滯容忍地板（防手改 config 設 1s）
+    _POLISH_STALL_DEFAULT: float = 30.0      # polish_timeout=0／壞值時
+    # socket read timeout 地板：唔可以直接攞潤色預算當 socket 死線 ——
+    # 推理模型首字延遲隨時 >10s，實測連續 4 次 `Read timed out (read
+    # timeout=10)`，用戶睇到「網路連線失敗」但網路根本冇事。
+    _POLISH_MIN_READ_TIMEOUT: float = 30.0
+
     def __init__(self) -> None:
         self._config: AppConfig | None = None
         self._lifecycle = LifecycleManager()
@@ -910,7 +924,12 @@ class VoiceApp:
                 return
 
             self._invoke_gui("set_status", (str, "LLM 處理中..."))
-            result = self._try_llm_polish(selected, role_override=repolish_role, llm_processor=llm_processor)
+            result = self._try_llm_polish(
+                selected,
+                role_override=repolish_role,
+                llm_processor=llm_processor,
+                **self._repolish_expectation(),
+            )
             polished = result.text
             if result.error == "潤色逾時":
                 # 逾時時 polished 就係原文，照樣 paste 會用純文字覆寫用戶原本
@@ -929,6 +948,10 @@ class VoiceApp:
 
             logger.info("潤色選取文字結果: %d 個字元", len(polished))
             self._invoke_gui("append_result", (str, f"[潤色選取] {polished}"))
+            self._invoke_gui(
+                "append_result",
+                (str, self._format_llm_run_line(result, repolish_role)),
+            )
 
             restore = self._config.output.restore_clip if self._config else False
             if not ClipboardManager.paste_text(
@@ -946,6 +969,16 @@ class VoiceApp:
             self._end_exclusive()
             if final_status:
                 self._invoke_gui("set_status", (str, final_status))
+
+    def _repolish_expectation(self) -> dict:
+        """重新潤色路徑預期用邊個服務商／模型（空 = 跟主設定）。"""
+        if not self._config:
+            return {}
+        llm = self._config.llm
+        return {
+            "expect_provider": llm.repolish_provider or llm.active_provider,
+            "expect_model": llm.repolish_model,
+        }
 
     def _build_repolish_processor(self) -> tuple:
         """建立重新潤色用的 LLM 處理器和角色 ID。
@@ -1066,7 +1099,12 @@ class VoiceApp:
                 return
 
             self._invoke_gui("set_status", (str, "LLM 處理中..."))
-            result = self._try_llm_polish(source, role_override=repolish_role, llm_processor=llm_processor)
+            result = self._try_llm_polish(
+                source,
+                role_override=repolish_role,
+                llm_processor=llm_processor,
+                **self._repolish_expectation(),
+            )
             polished = result.text
             if result.not_configured:
                 self._notify_llm_not_configured()
@@ -1079,6 +1117,10 @@ class VoiceApp:
 
             logger.info("重新潤色結果: %s", polished)
             self._invoke_gui("append_result", (str, f"[重新潤色] {polished}"))
+            self._invoke_gui(
+                "append_result",
+                (str, self._format_llm_run_line(result, repolish_role)),
+            )
 
             if self._config and self._config.output.paste_mode:
                 from utils.clipboard import ClipboardManager
@@ -1336,10 +1378,10 @@ class VoiceApp:
                 elif result.error == "潤色逾時":
                     # 逾時 → 貼原文 + 專屬提示（逾時後 result.text 就係原文，
                     # 所以用 text 重算出嚟嘅預算同實際用嗰個一致）
-                    _to = int(self._polish_timeout_for(text))
+                    _to = int(self._polish_stall_for())
                     self._invoke_gui(
                         "notify_warning",
-                        (str, f"⚠ 潤色逾時（>{_to}s），已貼原文"),
+                        (str, f"⚠ 潤色逾時（連續 {_to}s 冇回應），已貼原文"),
                     )
                 else:
                     # A2：潤色失敗唔好靜默 —— 貼出嘅係未潤色原文，彈托盤通知俾用戶知
@@ -1666,21 +1708,99 @@ class VoiceApp:
         logger.info("LLM 未配置，顯示一次性引導提示")
         self._invoke_gui("notify_warning", (str, self._LLM_NOT_CONFIGURED_HINT))
 
-    def _notify_provider_switch(self, used_provider: str) -> None:
-        """潤色實際由別家服務商完成時告知用戶（U14）。"""
-        configured = self._config.llm.active_provider if self._config else ""
-        if not used_provider or used_provider == configured:
+    def _provider_name(self, key: str) -> str:
+        """服務商 key → 顯示名（搵唔到就用返 key）。"""
+        if not self._config:
+            return key
+        return self._config.llm.providers.get(key, {}).get("name", key) or key
+
+    def _notify_actual_llm(
+        self, result, expect_provider: str = "", expect_model: str = "",
+    ) -> None:
+        """實際用嘅服務商／模型同設定唔同就明示告知（U14 擴充）。
+
+        只比 provider 唔夠：設定頁曾經會靜默把「重新潤色模型」改寫成主服務商
+        嘅模型（DEVLOG 2026-08-23），同一個 provider 換咗模型，用戶一樣係
+        「同我設定嘅有出入」而且完全冇提示。
+        """
+        if not self._config:
             return
-        name = used_provider
-        if self._config:
-            name = self._config.llm.providers.get(used_provider, {}).get(
-                "name", used_provider,
+        expect_provider = expect_provider or self._config.llm.active_provider
+        used_provider = getattr(result, "used_provider", "") or ""
+        used_model = getattr(result, "used_model", "") or ""
+
+        if used_provider and used_provider != expect_provider:
+            logger.warning(
+                "LLM 服務商同設定唔同：設定=%s 實際=%s", expect_provider, used_provider,
             )
-        logger.warning("LLM 主服務商失敗，實際由 %s 完成潤色", used_provider)
-        self._invoke_gui(
-            "notify_warning",
-            (str, f"⚠ 主服務商失敗，本次潤色已改用「{name}」（{used_provider}）完成"),
-        )
+            self._invoke_gui(
+                "notify_warning",
+                (str, f"⚠ 本次潤色由「{self._provider_name(used_provider)}」"
+                      f"（{used_provider}）完成，同設定嘅"
+                      f"「{self._provider_name(expect_provider)}」唔同"),
+            )
+            return
+
+        # 同一個服務商但模型唔同 —— expect_model 為空代表「跟服務商預設」，
+        # 冇明確期望就唔好嘈。
+        if expect_model and used_model and used_model != expect_model:
+            logger.warning(
+                "LLM 模型同設定唔同：設定=%s 實際=%s", expect_model, used_model,
+            )
+            self._invoke_gui(
+                "notify_warning",
+                (str, f"⚠ 本次潤色實際用咗模型「{used_model}」，"
+                      f"同設定嘅「{expect_model}」唔同 —— 請到 設定 → LLM 檢查"),
+            )
+
+    @staticmethod
+    def _run_meta(result) -> dict:
+        """由 LLMResult 抽出要帶返上層 UI 嘅執行資訊。"""
+        return {
+            "elapsed_time": getattr(result, "elapsed_time", 0.0),
+            "used_provider": getattr(result, "used_provider", "") or "",
+            "used_model": getattr(result, "used_model", "") or "",
+            "reasoning_chars": int(getattr(result, "reasoning_chars", 0) or 0),
+        }
+
+    def _format_llm_run_line(self, result, role_id: str = "") -> str:
+        """做完一次潤色之後畀用戶睇嘅一行摘要（耗時／模型／角色）。
+
+        主語音管線一直有 `[計時] 錄音 … | ASR … | LLM …`，但重新潤色同潤色
+        選取文字完全冇 —— 用戶等咗幾十秒都唔知發生過咩事（2026-08-23 回報）。
+        """
+        parts = [f"LLM {getattr(result, 'elapsed_time', 0.0):.1f}s"]
+        used_model = getattr(result, "used_model", "") or ""
+        if used_model:
+            parts.append(f"模型: {used_model}")
+        used_provider = getattr(result, "used_provider", "") or ""
+        if used_provider:
+            parts.append(f"服務商: {self._provider_name(used_provider)}")
+        role_name = self._role_display_name(role_id)
+        if role_name:
+            parts.append(f"角色: {role_name}")
+        # 思考輸出字數 = 「思考模式有冇生效」嘅實證，唔使靠猜
+        thinking = int(getattr(result, "reasoning_chars", 0) or 0)
+        if thinking:
+            parts.append(f"思考 {thinking} 字")
+        return "[計時] " + " | ".join(parts)
+
+    def _role_display_name(self, role_id: str = "") -> str:
+        """角色 ID → 顯示名；解析唔到就返空字串（唔好拋，呢個淨係顯示用）。"""
+        if not self._config:
+            return ""
+        try:
+            from llm.roles import resolve_role
+
+            role = resolve_role(
+                role_id or self._config.llm.active_role,
+                self._config.llm.custom_roles,
+                self._config.llm.builtin_overrides,
+            )
+            return role.name or ""
+        except Exception as err:
+            logger.debug("角色名稱解析失敗: %s", err)
+            return ""
 
     def _polish_timeout_for(self, text: str, timeout_scale: float = 1.0) -> float:
         """算出本次潤色的逾時預算（秒）。
@@ -1692,12 +1812,28 @@ class VoiceApp:
         base = self._config.llm.polish_timeout if self._config else 0.0
         if not isinstance(base, (int, float)) or base <= 0:
             base = self._POLISH_TIMEOUT_UNLIMITED
+        else:
+            # polish_timeout 而家係「停滯容忍」，總時長要闊過佢，否則推理
+            # 模型思考完＋輸出完之前就已經爆錶（實測泰翻角色 7–9s 起跳）。
+            base = float(base) * self._POLISH_TOTAL_FACTOR
         by_length = len(text) * self._POLISH_SECONDS_PER_CHAR
         return min(max(base * timeout_scale, by_length), self._POLISH_TIMEOUT_MAX)
+
+    def _polish_stall_for(self) -> float:
+        """停滯容忍（秒）：連續咁耐冇任何 delta 就中止。
+
+        直接沿用用戶設定嘅 polish_timeout —— 對用戶嚟講「潤色最多等幾耐冇
+        反應」正正就係呢個意思。0／壞值 → _POLISH_STALL_DEFAULT。
+        """
+        base = self._config.llm.polish_timeout if self._config else 0.0
+        if not isinstance(base, (int, float)) or base <= 0:
+            return self._POLISH_STALL_DEFAULT
+        return max(float(base), self._POLISH_STALL_MIN)
 
     def _try_llm_polish(
         self, text: str, role_override: str = "", llm_processor=None,
         timeout_scale: float = 1.0,
+        expect_provider: str = "", expect_model: str = "",
     ):
         """嘗試用 LLM 潤色文字。返回結構化狀態。
 
@@ -1710,12 +1846,15 @@ class VoiceApp:
                            歷史重處理／檔案轉譯全部無限等，服務商送 keep-alive
                            心跳時就永遠卡死（2026-08-22 日誌實證）。批次路徑
                            （檔案轉譯逐段）用較大倍數，但仍然有限。
+            expect_provider: 呼叫端預期嘅服務商 key（空 = 主服務商）。實際同
+                           預期唔同就通知用戶 —— 重新潤色有自己嘅服務商設定，
+                           一律同主服務商比會永遠誤報或永遠唔報。
+            expect_model:  呼叫端預期嘅模型名（空 = 跟服務商預設，唔檢查）。
 
         Returns:
             LLMResultStatus: 結構化狀態（含 success, text, was_processed, error）
         """
-        import time as _time
-
+        from llm.deadline import PolishDeadline
         from llm.processor import LLMResultStatus
 
         processor = llm_processor or self._llm
@@ -1742,11 +1881,17 @@ class VoiceApp:
 
             self._invoke_gui("set_status", (str, "LLM 處理中..."))
 
-            # 逾時保護：夠鐘自動停止，貼出未潤色原文
-            timeout_s = self._polish_timeout_for(text, timeout_scale)
-            deadline = _time.monotonic() + timeout_s
-            should_stop = lambda: _time.monotonic() >= deadline  # noqa: E731
-            request_timeout = timeout_s
+            # 逾時保護：停滯（連續冇輸出）或超總時長就停，貼出未潤色原文。
+            # 推理模型思考期會持續送 reasoning_content，client 收到就會
+            # notify_progress()，所以長思考唔會被誤殺。
+            should_stop = PolishDeadline(
+                stall_seconds=self._polish_stall_for(),
+                total_seconds=self._polish_timeout_for(text, timeout_scale),
+            )
+            # read timeout 獨立於潤色預算：只用嚟兜「socket 真係死咗」。
+            request_timeout = max(
+                should_stop.stall_seconds, self._POLISH_MIN_READ_TIMEOUT,
+            )
 
             logger.info("LLM 潤色中...")
             result = processor.process(
@@ -1759,12 +1904,16 @@ class VoiceApp:
 
             # 逾時觸發 → 丟棄半截潤色，回傳原文
             if result.was_stopped:
-                logger.warning("LLM 潤色逾時（>%.0fs），貼出未潤色原文", timeout_s)
+                logger.warning(
+                    "LLM 潤色逾時（%s），貼出未潤色原文",
+                    should_stop.describe() or "用戶中止",
+                )
                 return LLMResultStatus(
                     success=False,
                     text=text,
                     was_processed=True,
                     error="潤色逾時",
+                    **self._run_meta(result),
                 )
 
             # 撞到 max_tokens 上限 → 丟棄半截潤色，回傳原文
@@ -1782,6 +1931,7 @@ class VoiceApp:
                     text=text,
                     was_processed=True,
                     error="潤色回覆被 max_tokens 截斷",
+                    **self._run_meta(result),
                 )
 
             # 從未配置服務商 → 不是失敗，不往結果區塞錯誤行（U1）
@@ -1793,6 +1943,7 @@ class VoiceApp:
                     was_processed=False,
                     error=result.error,
                     not_configured=True,
+                    **self._run_meta(result),
                 )
 
             # 有錯誤 → 顯示到主視窗讓用戶知道
@@ -1804,11 +1955,12 @@ class VoiceApp:
                     success=False,
                     text=text,
                     was_processed=True,
-                    error=result.error
+                    error=result.error,
+                    **self._run_meta(result),
                 )
 
-            # 潤色由別家服務商完成 → 明示告知（U14）
-            self._notify_provider_switch(getattr(result, "used_provider", ""))
+            # 實際服務商／模型同設定唔同 → 明示告知（U14）
+            self._notify_actual_llm(result, expect_provider, expect_model)
 
             # 參數容錯警告 → 通知用戶
             if result.warnings:
@@ -1829,7 +1981,8 @@ class VoiceApp:
                     success=True,
                     text=result.text,
                     was_processed=True,
-                    error=""
+                    error="",
+                    **self._run_meta(result),
                 )
 
             # LLM 返回相同文本（無變化）
@@ -1837,7 +1990,8 @@ class VoiceApp:
                 success=True,
                 text=result.text or text,
                 was_processed=True,
-                error=""
+                error="",
+                **self._run_meta(result),
             )
 
         except Exception as err:
@@ -1953,6 +2107,7 @@ class VoiceApp:
             request_timeout=self._polish_timeout_for(
                 max(chunks, key=len), self._FILE_POLISH_TIMEOUT_SCALE,
             ),
+            stall_timeout=self._polish_stall_for(),
         )
         return "\n".join(polished_parts)
 

@@ -16,7 +16,7 @@ import json
 import socket
 import time
 from collections.abc import Callable, Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
@@ -93,10 +93,17 @@ class ChatRequest:
     presence_penalty: float | None = None
     do_sample: bool | None = None
     provider_key: str = ""
+    # A（逃生門）＋ B（思考深度）合成嘅額外參數，直接合併入 payload，
+    # 可覆蓋上方內建參數（用戶明示指細控制權交畀佢）。
+    extra_params: dict[str, Any] = field(default_factory=dict)
 
     _OPTIONAL_PARAMS: tuple[str, ...] = (
         "top_p", "frequency_penalty", "presence_penalty", "do_sample",
     )
+    # 結構性 key 唔可以畀 A（逃生門）覆蓋——{"stream": false} 會令程式收到
+    # 非串流但照解析 SSE，輸出靜默空白。temperature/max_tokens 等先係
+    # 「生成參數」，先至係逃生門嘅合法範圍。
+    _STRUCTURAL_KEYS: frozenset[str] = frozenset({"model", "messages", "stream"})
 
     def to_payload(self, exclude: frozenset[str] | None = None) -> dict[str, Any]:
         """轉為 API 請求的 JSON body，可排除指定可選參數。"""
@@ -114,6 +121,17 @@ class ChatRequest:
             value = getattr(self, name)
             if value is not None:
                 payload[name] = value
+        # 額外參數最後合併——A 逃生門有權覆蓋內建（例如用戶指明 temperature）。
+        # 但結構性 key（model/messages/stream）停用，避免破壞串流契約。
+        for name, value in self.extra_params.items():
+            if name in skip or name in self._STRUCTURAL_KEYS:
+                continue
+            payload[name] = value
+        # 剝除（exclude）要**無條件**套用——唔可以只跳過 optional/extra，否則
+        # A 覆蓋咗內建 temperature 後，exclude={"temperature"} 重試仍會送出內建
+        # 值，實際並冇剝走（reviewer 揪出）。
+        for name in skip:
+            payload.pop(name, None)
         return payload
 
 
@@ -167,6 +185,8 @@ class LLMClient:
         presence_penalty: float = 0.0,
         do_sample: bool = True,
         timeout: int = _DEFAULT_TIMEOUT,
+        thinking_params: dict[str, Any] | None = None,
+        extra_params: dict[str, Any] | None = None,
     ) -> None:
         self._provider = provider
         self._temperature = temperature
@@ -176,6 +196,8 @@ class LLMClient:
         self._presence_penalty = presence_penalty
         self._do_sample = do_sample
         self._timeout = timeout
+        self._thinking_params = dict(thinking_params or {})
+        self._extra_params = dict(extra_params or {})
         self._endpoint = self._build_endpoint(provider.api_url)
         # iter 3 Bug C：`_param_warnings` 維持存在僅作為 deprecated 相容層
         # （舊呼叫者讀 client.param_warnings），但新的 chat_with_warnings /
@@ -299,6 +321,13 @@ class LLMClient:
                     read=self._timeout,
                 ),
             )
+        except urllib3.exceptions.ReadTimeoutError:
+            # 唔好講成「網路連線失敗」—— 呢個 case 網路完全冇事，係服務商
+            # 遲遲未送 HTTP header（模型排隊／推理中）。舊訊息令用戶去查網路
+            # 同 API Key，查極都查唔到（2026-08-23 用戶回報）。
+            msg = _slow_provider_msg(self._timeout)
+            logger.error(msg)
+            raise RuntimeError(msg)
         except urllib3.exceptions.HTTPError as err:
             msg = redact(f"網路連線失敗：{err}", self._provider.api_key)
             logger.error(msg)
@@ -589,6 +618,7 @@ class LLMClient:
         stream: bool,
     ) -> ChatRequest:
         """構建包含所有可選參數的 ChatRequest。"""
+        extra = {**self._thinking_params, **self._extra_params}
         return ChatRequest(
             messages=tuple(messages),
             model=self._provider.model,
@@ -600,6 +630,7 @@ class LLMClient:
             presence_penalty=self._presence_penalty,
             do_sample=self._do_sample,
             provider_key=self._provider.key,
+            extra_params=extra,
         )
 
     @staticmethod
@@ -620,6 +651,10 @@ class LLMClient:
         for name in ChatRequest._OPTIONAL_PARAMS:
             if getattr(request, name) is not None:
                 sent_optional.add(name)
+        # A／B 送嘅額外參數同樣要納入剝除 —— 唔可以用戶填咗個唔支援嘅 key
+        # 就令成個請求 400 卡死。注意 exclude 重試之後 to_payload 已跳過，
+        # 呢度唔會再見到已剝走嘅 key（但保險起見照加）。
+        sent_optional.update(request.extra_params.keys())
 
         if not sent_optional:
             return frozenset()
@@ -716,12 +751,25 @@ class LLMClient:
                 raw_line = bytes(buffer[:idx])
                 del buffer[: idx + skip]
 
-                content, reason, is_done = LLMClient._parse_sse_line(raw_line)
+                content, reason, is_done, reasoning = (
+                    LLMClient._parse_sse_line(raw_line)
+                )
+                has_delta = bool(content) or bool(reasoning)
+                if reasoning and meta is not None:
+                    # 累計思考輸出長度：用戶問「我調嘅思考深度到底有冇生效」，
+                    # 有冇收到 reasoning_content 就係最直接嘅實證。
+                    meta["reasoning_chars"] = (
+                        meta.get("reasoning_chars", 0) + len(reasoning)
+                    )
                 if is_done:
                     logger.debug("SSE 串流結束: 收到 [DONE]")
                     return
                 if reason and meta is not None:
                     meta["finish_reason"] = reason
+                if has_delta:
+                    # 包括推理模型思考輸出：唔會 yield 出去，但一定要算進度，
+                    # 否則長思考會撞停滯上限被殺（2026-08-23 實測卡死點）。
+                    _notify_progress(should_stop)
                 if content:
                     yield content
 
@@ -732,7 +780,9 @@ class LLMClient:
 
         # 串流自然結束，但最後一行冇換行結尾
         if buffer:
-            content, reason, is_done = LLMClient._parse_sse_line(bytes(buffer))
+            content, reason, is_done, _reasoning = LLMClient._parse_sse_line(
+                bytes(buffer)
+            )
             if not is_done:
                 if reason and meta is not None:
                     meta["finish_reason"] = reason
@@ -782,24 +832,35 @@ class LLMClient:
         return idx, skip
 
     @staticmethod
-    def _parse_sse_line(raw_line: bytes) -> tuple[str, str, bool]:
-        """解析單行 SSE → (content, finish_reason, is_done)。"""
+    def _parse_sse_line(raw_line: bytes) -> tuple[str, str, bool, str]:
+        """解析單行 SSE → (content, finish_reason, is_done, reasoning)。
+
+        `reasoning` = 推理模型嘅思考輸出（`delta.reasoning_content`）。佢唔會
+        併入結果，但有兩個用途：(1) 證明「模型真係喺度做嘢」，唔好被停滯逾時
+        誤殺（見 llm/deadline.py）；(2) 統計字數，畀用戶確認思考模式有冇生效。
+        註解行、空 delta、`[DONE]` 一律返空字串。
+        """
         line = raw_line.decode("utf-8", errors="replace").strip()
 
         if not line or not line.startswith("data:"):
-            return "", "", False
+            return "", "", False, False
 
         data_str = line[len("data:"):].strip()
         if data_str == _SSE_DONE_SENTINEL:
-            return "", "", True
+            return "", "", True, False
 
         try:
             data = json.loads(data_str)
         except json.JSONDecodeError:
             logger.debug("SSE 行 JSON 解析跳過: %s", data_str[:80])
-            return "", "", False
+            return "", "", False, False
 
-        return _extract_delta_content(data), _extract_finish_reason(data), False
+        return (
+            _extract_delta_content(data),
+            _extract_finish_reason(data),
+            False,
+            _extract_delta_reasoning(data),
+        )
 
     @staticmethod
     def _parse_sync_response(response: Any) -> ChatResponse:
@@ -846,6 +907,14 @@ class LLMClient:
 
 # ─── 工具函數 ──────────────────────────────────────────────
 
+def _slow_provider_msg(timeout: int | float) -> str:
+    """服務商喺 read timeout 內連 HTTP header 都未送出時嘅人話訊息。"""
+    return (
+        f"服務商 {int(timeout)} 秒內都未開始回應（模型可能排隊或推理中）。"
+        "可到 設定 → LLM 調高「潤色停滯逾時」，或換一個較快的模型。"
+    )
+
+
 def _extract_delta_content(data: dict[str, Any]) -> str:
     """
     從 SSE JSON 中提取 delta content。
@@ -858,6 +927,46 @@ def _extract_delta_content(data: dict[str, Any]) -> str:
 
     delta = choices[0].get("delta", {})
     return delta.get("content", "") or ""
+
+
+def _extract_delta_reasoning(data: dict[str, Any]) -> str:
+    """提取推理模型嘅思考輸出。
+
+    支援的路徑: choices[0].delta.reasoning_content（DeepSeek / SiliconFlow）
+    同 choices[0].delta.reasoning（部分 OpenAI 相容端點）。
+
+    刻意**唔會**併入潤色結果 —— 思考過程唔係用戶想貼出去嘅文字；
+    它唯一的用途係證明「模型正在做嘢」，令停滯逾時唔好誤殺。
+    """
+    choices = data.get("choices")
+    if not choices or not isinstance(choices, list):
+        return ""
+
+    first = choices[0]
+    if not isinstance(first, dict):
+        return ""
+    delta = first.get("delta", {})
+    if not isinstance(delta, dict):
+        return ""
+    for key in ("reasoning_content", "reasoning"):
+        value = delta.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def _notify_progress(should_stop: Callable[[], bool] | None) -> None:
+    """通知 should_stop「串流有進度」（duck typing，普通 lambda 直接跳過）。
+
+    見 llm/deadline.PolishDeadline。清理／通知失敗唔可以拖冧串流解析，
+    所以整段包 try/except。
+    """
+    notify = getattr(should_stop, "notify_progress", None)
+    if callable(notify):
+        try:
+            notify()
+        except Exception as err:  # pragma: no cover - 防禦性
+            logger.warning("進度通知異常: %s", err)
 
 
 def _extract_finish_reason(data: dict[str, Any]) -> str:
