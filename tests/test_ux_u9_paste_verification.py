@@ -174,7 +174,31 @@ class TestForegroundWindowHelper:
         assert cb.foreground_window() == 4321
 
 
-# ─────────────────── app 層：錄音當下記下目標視窗 ───────────────────
+class TestWindowProcessIdHelper:
+    def test_returns_owner_pid(self, monkeypatch) -> None:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        import utils.clipboard as cb
+
+        def fake_get_pid(_hwnd, pid_ptr):
+            ctypes.cast(pid_ptr, ctypes.POINTER(wt.DWORD)).contents.value = 4321
+            return 99
+
+        monkeypatch.setattr(cb, "_GetWindowThreadProcessId", fake_get_pid)
+        assert cb.window_process_id(777) == 4321
+
+    def test_invalid_handle_returns_zero(self, monkeypatch) -> None:
+        import utils.clipboard as cb
+
+        monkeypatch.setattr(
+            cb, "_GetWindowThreadProcessId",
+            lambda *_args: (_ for _ in ()).throw(OSError("boom")),
+        )
+        assert cb.window_process_id(777) == 0
+
+
+# ─────────────────── app 層：記住並安全更新目標視窗 ───────────────────
 
 class TestAppRemembersTargetWindow:
     @pytest.fixture
@@ -213,3 +237,60 @@ class TestAppRemembersTargetWindow:
         )
         app._on_recording_start()
         assert app._target_hwnd == 0
+
+
+class TestExplicitClickRetargetsActiveFlow:
+    @pytest.fixture
+    def app(self):
+        import threading
+
+        from app.app import VoiceApp
+
+        a = VoiceApp.__new__(VoiceApp)
+        a._processing_lock = threading.Lock()
+        a._is_recording_flow = False
+        a._is_processing = True
+        a._is_repolishing = False
+        a._target_hwnd = 111
+        return a
+
+    def test_click_in_other_app_updates_target(self, app, monkeypatch) -> None:
+        """流程中明確點選另一個輸入視窗，完成時應貼到新目標。"""
+        import utils.clipboard as cb
+
+        monkeypatch.setattr(app, "_capture_target_window", lambda: 222)
+        monkeypatch.setattr(cb, "window_process_id", lambda _hwnd: 9876)
+        monkeypatch.setattr("app.app.os.getpid", lambda: 1234)
+
+        app._retarget_after_click()
+
+        assert app._target_hwnd == 222
+
+    def test_click_is_ignored_without_active_flow(self, app, monkeypatch) -> None:
+        app._is_processing = False
+        monkeypatch.setattr(app, "_capture_target_window", lambda: 222)
+
+        app._retarget_after_click()
+
+        assert app._target_hwnd == 111
+
+    def test_own_indicator_window_never_becomes_target(self, app, monkeypatch) -> None:
+        import utils.clipboard as cb
+
+        monkeypatch.setattr(app, "_capture_target_window", lambda: 333)
+        monkeypatch.setattr(cb, "window_process_id", lambda _hwnd: 1234)
+        monkeypatch.setattr("app.app.os.getpid", lambda: 1234)
+
+        app._retarget_after_click()
+
+        assert app._target_hwnd == 111
+
+    def test_unknown_window_owner_does_not_weaken_guard(self, app, monkeypatch) -> None:
+        import utils.clipboard as cb
+
+        monkeypatch.setattr(app, "_capture_target_window", lambda: 444)
+        monkeypatch.setattr(cb, "window_process_id", lambda _hwnd: 0)
+
+        app._retarget_after_click()
+
+        assert app._target_hwnd == 111

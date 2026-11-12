@@ -431,11 +431,15 @@ def test_bad_saved_position_requests_auto_center_heal():
         pytest.skip("無 PySide6")
     from gui.recording_indicator import RecordingIndicator
 
-    ind = RecordingIndicator(saved_pos=(1574, 683))
-    seen = []
-    ind.auto_center_requested.connect(lambda: seen.append(1))
-    ind.show_recording()
-    ind.hide_recording()
+    from gui import screen_utils
+
+    with patch.object(screen_utils, "available_rects", return_value=USER_SCREENS), \
+         patch.object(screen_utils, "cursor_screen_rect", return_value=USER_SCREENS[1]):
+        ind = RecordingIndicator(saved_pos=(1574, 683))
+        seen = []
+        ind.auto_center_requested.connect(lambda: seen.append(1))
+        ind.show_recording()
+        ind.hide_recording()
     assert seen, "壞座標必須觸發自我修復信號"
 
 

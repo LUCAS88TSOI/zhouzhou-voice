@@ -69,10 +69,16 @@ class TestRunPolishSelection:
             va._run_polish_selection()
 
         mock_build.assert_not_called()
-        warnings = [c.args[1][1] for c in mock_gui.call_args_list if c.args[0] == "notify_warning"]
+        warnings = [
+            c.args[1][1] for c in mock_gui.call_args_list
+            if c.args[0] in {"notify_warning", "notify_flow_warning"}
+        ]
         assert any("未偵測到選取文字" in w for w in warnings)
         # 未偵測到選取文字唔應該改動狀態列（唔應該彈綠色「完成」指示燈）
-        assert not any(c.args[0] == "set_status" for c in mock_gui.call_args_list)
+        assert not any(
+            c.args[0] in {"set_status", "set_flow_status"}
+            for c in mock_gui.call_args_list
+        )
 
     def test_locked_when_already_processing(self):
         # R7：忙碌狀態改由 _is_processing 旗標表示，而非長時間持鎖
@@ -98,7 +104,10 @@ class TestRunPolishSelection:
                 patch.object(va, "_build_repolish_processor", return_value=(None, "")):
             va._run_polish_selection()
 
-        statuses = [c.args[1][1] for c in mock_gui.call_args_list if c.args[0] == "set_status"]
+        statuses = [
+            c.args[1][1] for c in mock_gui.call_args_list
+            if c.args[0] in {"set_status", "set_flow_status"}
+        ]
         assert "未配置 LLM" in statuses
 
     def test_success_pastes_polished_text(self):
@@ -123,7 +132,10 @@ class TestRunPolishSelection:
             restore=va._config.output.restore_clip,
             expect_hwnd=va._target_hwnd,
         )
-        statuses = [c.args[1][1] for c in mock_gui.call_args_list if c.args[0] == "set_status"]
+        statuses = [
+            c.args[1][1] for c in mock_gui.call_args_list
+            if c.args[0] in {"set_status", "set_flow_status"}
+        ]
         assert statuses[-1] == "完成"
 
     def test_llm_failure_shows_warning(self):
@@ -141,7 +153,10 @@ class TestRunPolishSelection:
             )
             va._run_polish_selection()
 
-        warnings = [c.args[1][1] for c in mock_gui.call_args_list if c.args[0] == "notify_warning"]
+        warnings = [
+            c.args[1][1] for c in mock_gui.call_args_list
+            if c.args[0] in {"notify_warning", "notify_flow_warning"}
+        ]
         assert any("潤色選取文字失敗" in w for w in warnings)
         # LLM 失敗仍會貼返原文（result.text 喺失敗時等於選取原文），唔係靜默中斷
         mock_paste.assert_called_once_with(
@@ -150,7 +165,10 @@ class TestRunPolishSelection:
             expect_hwnd=va._target_hwnd,
         )
         # 記錄現行行為：LLM 失敗仍以「完成」收尾（狀態列語意屬既有 code review 記錄，非本測試範圍）
-        statuses = [c.args[1][1] for c in mock_gui.call_args_list if c.args[0] == "set_status"]
+        statuses = [
+            c.args[1][1] for c in mock_gui.call_args_list
+            if c.args[0] in {"set_status", "set_flow_status"}
+        ]
         assert statuses[-1] == "完成"
 
     def test_paste_failure_shows_warning(self):
@@ -168,7 +186,10 @@ class TestRunPolishSelection:
             )
             va._run_polish_selection()
 
-        warnings = [c.args[1][1] for c in mock_gui.call_args_list if c.args[0] == "notify_warning"]
+        warnings = [
+            c.args[1][1] for c in mock_gui.call_args_list
+            if c.args[0] in {"notify_warning", "notify_flow_warning"}
+        ]
         assert any("未能自動貼上" in w for w in warnings)
 
     def test_lock_released_after_run(self):
@@ -192,7 +213,10 @@ class TestRunPolishSelection:
                 ):
             va._run_polish_selection()
 
-        statuses = [c.args[1][1] for c in mock_gui.call_args_list if c.args[0] == "set_status"]
+        statuses = [
+            c.args[1][1] for c in mock_gui.call_args_list
+            if c.args[0] in {"set_status", "set_flow_status"}
+        ]
         assert statuses[-1] == "失敗"
         # finally 必須釋放鎖，否則後續錄音/重新潤色會被永久卡死
         assert va._processing_lock.acquire(blocking=False)

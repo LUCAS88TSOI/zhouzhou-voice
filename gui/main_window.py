@@ -321,6 +321,7 @@ class MainWindow(QMainWindow):
             indicator = RecordingIndicator(saved_pos=saved)
             indicator.position_changed.connect(self._on_indicator_moved)
             indicator.auto_center_requested.connect(self._on_indicator_auto_center)
+            indicator.abort_requested.connect(self._on_indicator_abort)
             return indicator
         except Exception as err:
             logger.error("無法建立錄音指示器: %s", err)
@@ -341,6 +342,50 @@ class MainWindow(QMainWindow):
         """
         if self._app_controller is not None:
             self._app_controller.reset_indicator_position(notify_gui=False)
+
+    @Slot()
+    def _on_indicator_abort(self) -> None:
+        """浮窗「中斷」按鈕 → 要求 VoiceApp 取消所有流程並開啟設定頁。"""
+        if self._app_controller is not None:
+            self._app_controller.abort_current_flow()
+
+    @Slot()
+    def abort_to_settings(self) -> None:
+        """浮窗「中斷」後跳到設定頁（由 VoiceApp._invoke_gui 排隊驅動）。
+
+        先 set_status(READY) 解除 `_BUSY_STATUSES`，否則 `_navigate_to_settings`
+        會拒絕開啟（錄音／識別／潤色進行中）。set_status 順手隱藏浮窗。
+        """
+        self.set_status(STATUS_READY)
+        self.showNormal()
+        self.activateWindow()
+        self.raise_()
+        self._navigate_to_settings()
+
+    def _accept_flow_update(self, gen: int) -> bool:
+        """Queued GUI command 只接受仍屬目前 generation 的流程。"""
+        controller = self._app_controller
+        return controller is None or not controller._flow_cancelled(gen)
+
+    @Slot(str, int)
+    def set_flow_status(self, status: str, gen: int) -> None:
+        if self._accept_flow_update(gen):
+            self.set_status(status)
+
+    @Slot(str, int)
+    def append_flow_result(self, text: str, gen: int) -> None:
+        if self._accept_flow_update(gen):
+            self.append_result(text)
+
+    @Slot(str, int)
+    def notify_flow_warning(self, text: str, gen: int) -> None:
+        if self._accept_flow_update(gen):
+            self.notify_warning(text)
+
+    @Slot(int)
+    def refresh_flow_history(self, gen: int) -> None:
+        if self._accept_flow_update(gen):
+            self.refresh_history()
 
     @Slot()
     def _on_indicator_reset_requested(self) -> None:

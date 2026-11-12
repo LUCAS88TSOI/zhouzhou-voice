@@ -15,9 +15,12 @@
 from __future__ import annotations
 
 import json
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any
 
+from PySide6.QtCore import Q_ARG, QMetaObject, Qt, Slot
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QDialog,
@@ -168,12 +171,14 @@ class LLMInspectorDialog(QDialog):
     def __init__(
         self,
         summary: InspectorSummary,
-        send_test: Callable[[], dict[str, Any]] | None = None,
+        send_test: Callable[[Callable[[], bool]], dict[str, Any]] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
         self._summary = summary
         self._send_test = send_test
+        self._cancel_send = threading.Event()
+        self.finished.connect(lambda _result: self._cancel_send.set())
         self.setWindowTitle("預覽實際請求")
         self.resize(760, 560)
 
@@ -214,14 +219,28 @@ class LLMInspectorDialog(QDialog):
             return
         self._send_btn.setEnabled(False)
         self._send_btn.setText("發送中...")
-        try:
-            result = self._send_test()
-            self._result_view.setPlainText(_render_result(result))
-        except Exception as exc:  # noqa: BLE001 —— dialog 唔好炸，顯示返錯誤
-            self._result_view.setPlainText(f"發送失敗：{exc}")
-        finally:
-            self._send_btn.setEnabled(True)
-            self._send_btn.setText("發送測試")
+        self._cancel_send.clear()
+
+        def run() -> None:
+            try:
+                text = _render_result(self._send_test(self._cancel_send.is_set))
+            except Exception as exc:  # noqa: BLE001 —— dialog 唔好炸，顯示返錯誤
+                text = f"發送失敗：{exc}"
+            try:
+                QMetaObject.invokeMethod(
+                    self, "_finish_send", Qt.ConnectionType.QueuedConnection,
+                    Q_ARG(str, text),
+                )
+            except RuntimeError:
+                pass  # dialog 已關閉
+
+        threading.Thread(target=run, daemon=True, name="llm-inspector-test").start()
+
+    @Slot(str)
+    def _finish_send(self, text: str) -> None:
+        self._result_view.setPlainText(text)
+        self._send_btn.setEnabled(True)
+        self._send_btn.setText("發送測試")
 
 
 def _render_result(result: dict[str, Any]) -> str:

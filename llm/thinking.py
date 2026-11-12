@@ -18,8 +18,9 @@ B 策略（錯唔到）—— 對唔確定支援嘅服務商**一律唔送任何
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 
 __all__ = ["ThinkingTranslation", "translate_thinking"]
 
@@ -66,6 +67,14 @@ def _rule_openai(level: str, model: str) -> dict[str, Any]:
 
 def _rule_siliconflow(level: str, model: str) -> dict[str, Any]:
     # SiliconFlow 上跑 DeepSeek / Qwen 推理版：enable_thinking + thinking_budget
+    # 特別防禦（2026-08-25 實測）：SiliconFlow「Thinking 版」模型（模型名含
+    # Terminus / think / reasoner / r1）本身已內建思考，再送 enable_thinking
+    # 會令模型整段輸出寫晒落 reasoning_content、正式 content 由頭到尾保持空、
+    # 最後 finish_reason=stop → 程式收唔到任何 content 誤報「LLM 回應為空」
+    # （隔離實測：content_chunks=0、reasoning_chunks=19）。對呢類模型一律唔送
+    # enable_thinking，note 教用戶用「額外參數」逃生門精細控制。
+    if "terminus" in (model or "").lower() or _is_builtin_thinking(model):
+        return {}
     if level == "off":
         return {"enable_thinking": False}
     return {"enable_thinking": True, "thinking_budget": _BUDGET[level]}
@@ -89,6 +98,25 @@ _DEFAULT_NOTE = (
     "此服務商目前未有對應嘅思考深度參數，未送出任何設定"
     "（可以用「額外參數」自訂）。"
 )
+
+
+def _is_builtin_thinking(model: str) -> bool:
+    """模型本身是否已內建思考（唔使 `enable_thinking` 開關）。
+
+    SiliconFlow 上嘅「Thinking 版」模型（模型名含 Terminus / think / reasoner /
+    r1）開機就係思考模式，**唔支援、亦唔需要** `enable_thinking` 參數 —— 再送
+    呢個參數會令模型把成段輸出寫晒落 `reasoning_content`，正式 `content` 由頭
+    到尾保持空、最後 `finish_reason=stop` → 程式收唔到任何 content，誤報
+    「LLM 回應為空」（2026-08-25 隔離實測：content_chunks=0 / reasoning_chunks=19）。
+
+    Returns:
+        True = 已內建思考，唔應該送 enable_thinking。
+    """
+    m = (model or "").lower()
+    for marker in ("terminus", "think", "reasoner", "r1"):
+        if marker in m:
+            return True
+    return False
 
 
 def _supports_reasoning(provider_key: str, model: str) -> bool:
@@ -124,6 +152,10 @@ def translate_thinking(
     if not level or level == "auto":
         # 未指定＝唔干預，交返畀模型自己決定（唔係「無思考」）
         return ThinkingTranslation(params={}, note="", supported=False)
+    if level not in {"off", "low", "medium", "high"}:
+        return ThinkingTranslation(
+            params={}, note=f"未知思考深度 {level!r}，未送出任何設定。", supported=False,
+        )
 
     rule = _RULES.get(provider_key)
     if rule is None:
@@ -134,6 +166,22 @@ def translate_thinking(
         return ThinkingTranslation(
             params={},
             note=f"模型 {model} 唔支援思考深度參數，未送出任何設定。",
+            supported=False,
+        )
+
+    # 內建思考版（Terminus / Think / R1 等）本身已在思考，唔需要「思考深度」參數。
+    # 2026-08-25 實測：再送 enable_thinking 會令模型整段輸出寫晒落 reasoning_content、
+    # 正式 content 由頭到尾保持空、finish_reason=stop（收唔到任何 content）
+    # → 誤報「LLM 回應為空」。此檢查對所有 provider 適用，早退並用 note 說明。
+    if _is_builtin_thinking(model):
+        return ThinkingTranslation(
+            params={},
+            note=(
+                "模型本身已內建思考（模型名含 Terminus/Think/Reasoner/R1）——"
+                "唔需要「思考深度」參數；再送 enable_thinking 會令模型整段輸出"
+                "寫入 reasoning_content、正式 content 保持空，誤報「LLM 回應為空」。"
+                "可用「額外參數」逃生門精細控制。"
+            ),
             supported=False,
         )
 

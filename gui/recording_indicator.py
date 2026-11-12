@@ -17,9 +17,9 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import Qt, QPoint, QRect, QTimer, Signal, Slot
+from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QPushButton, QWidget
 
 from gui import screen_utils
 from utils.logger import get_logger
@@ -34,8 +34,14 @@ _DOT_CX = 36          # 脈衝圓點中心 X
 _DOT_BASE_R = 10      # 圓點基礎半徑
 _DOT_PULSE_R = 4      # 脈衝額外半徑（實際 10 ~ 14）
 _TEXT_LEFT = 64       # 文字左邊界，須 >= _DOT_CX + _DOT_BASE_R + _DOT_PULSE_R
-_TEXT_RIGHT_PAD = 16
 _FONT_PT = 18
+
+# 中斷按鈕（右上角）：尺寸、位置邊距
+_BTN_W = 60
+_BTN_H = 26
+_BTN_MARGIN = 8
+# 文字右邊界預留中斷按鈕空間，避免文字同按鈕重疊
+_TEXT_RIGHT_PAD = _BTN_W + _BTN_MARGIN * 2
 
 _BG_COLOR = QColor(30, 30, 30, 210)       # 半透明深色背景
 _TEXT_COLOR = QColor(255, 255, 255, 220)
@@ -90,6 +96,8 @@ class RecordingIndicator(QWidget):
 
     position_changed = Signal(int, int)
     auto_center_requested = Signal()
+    # 中斷按鈕被撳 → 上層取消所有進行中流程並開啟設定頁
+    abort_requested = Signal()
 
     def __init__(
         self,
@@ -124,6 +132,22 @@ class RecordingIndicator(QWidget):
         )
 
         self.setFixedSize(_WIDTH, _HEIGHT)
+
+        # 中斷按鈕（右上角垂直置中）。完成態（綠窗準備隱藏）唔顯示，其餘流程
+        # 狀態顯示；撳佢取消所有進行中流程並開啟設定頁。
+        self._abort_btn = QPushButton("中斷", self)
+        self._abort_btn.setFixedSize(_BTN_W, _BTN_H)
+        self._abort_btn.move(_WIDTH - _BTN_W - _BTN_MARGIN, (_HEIGHT - _BTN_H) // 2)
+        self._abort_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # 唔搶鍵盤焦點
+        self._abort_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._abort_btn.setStyleSheet(
+            "QPushButton { background-color: rgba(255,255,255,0.14);"
+            " color: rgba(255,255,255,0.92); border: 1px solid rgba(255,255,255,0.35);"
+            " border-radius: 5px; padding: 0; font-size: 12px; }"
+            "QPushButton:hover { background-color: rgba(255,255,255,0.28); }"
+        )
+        self._abort_btn.clicked.connect(self._on_abort_clicked)
+
         if saved_pos is not None:
             self.move(*saved_pos)
         # 建構期無人接得住信號，故只記錄「需要修復壞設定」，延到首次 show 才 emit
@@ -193,7 +217,15 @@ class RecordingIndicator(QWidget):
 
         self._state = state
         self._text = text if text is not None else _STATE_DEFAULT_TEXT[state]
+        # 中斷按鈕：完成態（綠色「完成」幾秒就隱藏）唔顯示，其餘流程狀態顯示
+        self._abort_btn.setVisible(state != STATE_DONE)
         self.update()
+
+    @Slot()
+    def _on_abort_clicked(self) -> None:
+        """中斷按鈕被撳 → 通知上層取消所有流程並開啟設定頁。"""
+        logger.info("浮窗中斷按鈕被撳")
+        self.abort_requested.emit()
 
     def get_position(self) -> tuple[int, int]:
         """返回當前位置 (x, y)。"""

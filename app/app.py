@@ -9,15 +9,18 @@ CC語音 - 應用主類
 from __future__ import annotations
 
 import ctypes
+import os
 import sys
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 from app.lifecycle import LifecycleManager
+from llm.deadline import PolishDeadline
 from utils.config import AppConfig, ConfigManager, LLMConfig
 from utils.logger import get_logger, setup_logging
 
@@ -50,6 +53,44 @@ def _merge_text_overlap_parts(parts: list[str], max_check: int = 50) -> str:
                 break
         result = result + next_part[overlap:]
     return result
+
+
+class _CancelledStop:
+    """should_stop 包裝：保留 PolishDeadline 嘅 duck-type 介面，同時 OR 多一個「流程已取消」。
+
+    llm.client 收到有效 delta（含推理模型思考輸出）會 duck-type 呼叫
+    `should_stop.notify_progress()` 去重置停滯計時。若包裝冇曝露呢個方法，
+    推理模型思考期嘅 reasoning_content 就唔會重置計時，會重蹈 2026-08-23
+    誤殺推理模型嘅覆轍。故此處必須透傳 `notify_progress`，連同
+    `stall_seconds`／`total_seconds`／`describe`／`reason` 等介面。
+    """
+
+    __slots__ = ("_deadline", "_abort")
+
+    def __init__(self, deadline: PolishDeadline, abort_check: Callable[[], bool]) -> None:
+        self._deadline = deadline
+        self._abort = abort_check
+
+    def __call__(self) -> bool:
+        return self._deadline() or self._abort()
+
+    def notify_progress(self) -> None:
+        self._deadline.notify_progress()
+
+    @property
+    def reason(self) -> str:
+        return self._deadline.reason
+
+    @property
+    def stall_seconds(self) -> float:
+        return self._deadline.stall_seconds
+
+    @property
+    def total_seconds(self) -> float:
+        return self._deadline.total_seconds
+
+    def describe(self) -> str:
+        return self._deadline.describe()
 
 
 class AsrFailure(Enum):
@@ -148,6 +189,14 @@ class VoiceApp:
     # timeout=10)`，用戶睇到「網路連線失敗」但網路根本冇事。
     _POLISH_MIN_READ_TIMEOUT: float = 30.0
 
+    # 流程代號計數器（浮窗「中斷」用）。部分測試用 `VoiceApp.__new__` 建立實例、
+    # 唔行 __init__，故保留 class 層預設值 0；正常實例由 __init__ 寫入同值
+    # instance 層，兩者一齊運作。
+    _flow_gen: int = 0
+    _active_flow_gen: int = 0
+    _is_recording_flow: bool = False
+    _abort_event: threading.Event | None = None
+
     def __init__(self) -> None:
         self._config: AppConfig | None = None
         self._lifecycle = LifecycleManager()
@@ -168,6 +217,8 @@ class VoiceApp:
         self._hotkey = None         # HotkeyListener（錄音）
         self._repolish_hotkey = None  # HotkeyListener（重新潤色，可選）
         self._polish_selection_hotkey = None  # HotkeyListener（潤色選取文字，可選）
+        # 流程期間左鍵點選其他應用時更新貼上目標；單純切窗仍由 U9 守衛攔截。
+        self._target_mouse_listener = None
 
         # Phase 4: 熱詞
         self._hotword = None        # HotwordManager
@@ -191,6 +242,7 @@ class VoiceApp:
         # 錄音停止回調跑在 pynput 鉤子線程上，持鎖做 I/O 會讓全域快捷鍵失靈（R7）。
         self._is_processing: bool = False
         self._is_repolishing: bool = False
+        self._is_recording_flow: bool = False
         self._processing_lock = threading.Lock()
 
         # U1：LLM 未配置的引導提示只彈一次；U14：降級提示只在服務商真的換了才彈
@@ -202,6 +254,9 @@ class VoiceApp:
         # iter 3 Bug E：與 _is_processing 對稱，用 Lock 確保 check-and-set 原子性
         self._is_transcribing: bool = False
         self._transcribing_lock = threading.Lock()
+        # 當前批次轉錄器；浮窗「中斷」會呼叫 cancel()，把取消一路傳到
+        # FFmpeg 提取與 ASR 等待，而唔係只喺兩個檔案之間先察覺。
+        self._active_transcriber = None
 
         # In-flight worker registry：shutdown 時要等這些 daemon thread 結束，
         # 避免資料庫寫入/剪貼板操作被中途打斷。
@@ -211,6 +266,21 @@ class VoiceApp:
         # Shutdown guard：shutdown() 將其設為 True，後續 _spawn_worker 會拒絕
         # 新 worker 請求（避免 hotkey listener 尚未停止時新錄音進入導致 race）。
         self._is_shutting_down: bool = False
+
+        # 流程代號計數器（浮窗「中斷」用）：每個流程開始攞一個新代號；中斷就
+        # bump 代號，令所有 in-flight 截取咗舊代號嘅 worker 失效。用代號而唔係
+        # 共用 cancel event，避免「中斷後又開始新錄音」令舊 worker 復活。
+        self._flow_gen: int = 0
+        # 當前語音流程（錄音中）所屬代號，供 _on_recording_stop 傳落 worker。
+        self._active_flow_gen: int = 0
+        # 中斷事件：只由 abort_current_flow 設定。語音／重新潤色／潤色選取用
+        # `_flow_gen` 做取消判定（呢三條與錄音互斥，唔會誤取消）；但背景批次
+        # 轉錄唔與錄音互斥，冇權用 `_flow_gen`（否則用戶一開新錄音就誤取消成
+        # 批轉錄）——故轉錄改用呢個獨立事件，只有真「中斷」先 set。
+        self._abort_event = threading.Event()
+
+        # 伺服器模式：本機 OpenAI 兼容 ASR 接口（俾 Spokenly 調用）
+        self._asr_server = None
 
     # ─── 公開屬性 ──────────────────────────────────────────
 
@@ -262,7 +332,7 @@ class VoiceApp:
             self._print_banner()
 
             # 錄音器起不來時開機就提示，不用等使用者按半天快捷鍵才發現
-            if self._recorder is None or not self._recorder.is_open:
+            if not self._server_mode and (self._recorder is None or not self._recorder.is_open):
                 self._invoke_gui("notify_warning", (str, self._NO_MIC_HINT))
                 self._invoke_gui("set_status", (str, "未偵測到麥克風"))
 
@@ -311,6 +381,10 @@ class VoiceApp:
 
         logger.info("CC語音 v%s 正在啟動...", self._config.version)
 
+        if self._config.server.enabled:
+            self._initialize_server_mode()
+            return
+
         # Phase 2: 錄音 + ASR + 文字處理
         self._init_recorder()
         self._init_asr()
@@ -322,6 +396,7 @@ class VoiceApp:
         self._lifecycle.register_shutdown(self._stop_repolish_hotkey)
         self._init_polish_selection_hotkey()
         self._lifecycle.register_shutdown(self._stop_polish_selection_hotkey)
+        self._init_target_window_tracker()
 
         # Phase 4: 熱詞
         self._init_hotword()
@@ -334,6 +409,81 @@ class VoiceApp:
 
         # Phase 7: GUI（最後初始化）
         self._init_gui()
+
+    # ─── 伺服器模式 ────────────────────────────────────────
+
+    @property
+    def _server_mode(self) -> bool:
+        return self._config is not None and self._config.server.enabled
+
+    def _initialize_server_mode(self) -> None:
+        """精簡初始化：只開 ASR + 文字處理 + 熱詞 + 托盤，唔開錄音／快捷鍵／LLM。"""
+        logger.info("伺服器模式：只提供本機 ASR 接口")
+        self._init_asr()
+        self._init_text_processor()
+        self._init_hotword()
+        self._init_recording_db()   # 設定頁錄音歷史分頁需要
+        self._init_gui()
+        self._init_server()
+
+    def _init_server(self) -> None:
+        """啟動 OpenAI 兼容 HTTP 接口。失敗（例如 port 被佔）要讓用戶知道。"""
+        from core.asr_server import ASRServer
+
+        port = self._config.server.port
+        try:
+            self._asr_server = ASRServer(
+                port=port, transcribe=self._server_transcribe,
+                model_name=self._config.asr.model,
+            )
+            self._asr_server.start()
+            self._lifecycle.register_shutdown(self._asr_server.stop)
+            self._invoke_gui("set_status", (str, f"伺服器模式 :{port}"))
+        except OSError as err:
+            logger.error("ASR 伺服器啟動失敗（port %d）: %s", port, err)
+            self._asr_server = None
+            self._invoke_gui(
+                "notify_warning", (str, f"⚠ 伺服器模式啟動失敗：port {port} 可能被佔用"),
+            )
+
+    def _server_transcribe(self, audio_bytes: bytes) -> str:
+        """伺服器請求：ASR → 文字處理 → 熱詞。失敗拋 RuntimeError（回 HTTP 500）。"""
+        duration = len(audio_bytes) / 4 / 16000
+        if duration > self._config.audio.long_audio_threshold:
+            outcome = self._recognize_long_audio(audio_bytes)
+        else:
+            outcome = self._try_recognize(audio_bytes)
+        if not outcome.ok:
+            raise RuntimeError(outcome.message)
+        text = (outcome.text or "").strip()
+        if not text:
+            return ""
+        if self._text_processor:
+            text = self._text_processor.process(text)
+        if self._hotword:
+            text = self._hotword.correct(text)
+        logger.info("伺服器識別 (%.1fs): %s", duration, text)
+        return text
+
+    def _restart_app(self) -> None:
+        """啟動新進程（帶 --restart，會等本進程釋放單實例 mutex）後退出。"""
+        import subprocess
+        from utils.startup import _startup_argv
+
+        cmd = _startup_argv() + ["--restart"]
+        logger.info("模式切換，重新啟動: %s", cmd)
+        try:
+            subprocess.Popen(
+                cmd, close_fds=True,
+                creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
+        except OSError as err:
+            logger.error("重新啟動失敗: %s", err)
+            self._invoke_gui("notify_warning", (str, "⚠ 自動重啟失敗，請手動重開程式"))
+            return
+        if self._qt_app is not None:
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(0, self._qt_app.quit)
 
     def _init_recording_db(self) -> None:
         """初始化錄音歷史資料庫。"""
@@ -600,6 +750,56 @@ class VoiceApp:
             self._polish_selection_hotkey.stop()
             self._polish_selection_hotkey = None
 
+    def _init_target_window_tracker(self) -> None:
+        """監聽流程期間的明確左鍵點選，允許用戶重新指定貼上視窗。"""
+        try:
+            from pynput import mouse
+
+            def on_click(_x, _y, button, pressed) -> None:
+                # WH_MOUSE_LL 在目標收到事件前回調；用 release 可確保 button-down
+                # 已讓新視窗取得前景權，呢度讀到嘅先係用戶真正點選嘅視窗。
+                if button == mouse.Button.left and not pressed:
+                    self._retarget_after_click()
+
+            self._target_mouse_listener = mouse.Listener(on_click=on_click)
+            self._target_mouse_listener.start()
+            self._lifecycle.register_shutdown(self._stop_target_window_tracker)
+            logger.info("貼上目標點選追蹤已啟動")
+        except Exception as err:  # noqa: BLE001 — 追蹤失敗仍保留原有安全比對
+            self._target_mouse_listener = None
+            logger.warning("無法啟動貼上目標點選追蹤: %s", err)
+
+    def _stop_target_window_tracker(self) -> None:
+        """停止貼上目標點選追蹤（lifecycle 清理用）。"""
+        if self._target_mouse_listener is not None:
+            self._target_mouse_listener.stop()
+            self._target_mouse_listener = None
+
+    def _retarget_after_click(self) -> None:
+        """流程中點選其他應用 → 將該前景視窗設為新的明確貼上目標。"""
+        with self._processing_lock:
+            active = (
+                self._is_recording_flow or self._is_processing or self._is_repolishing
+            )
+        if not active:
+            return
+
+        hwnd = self._capture_target_window()
+        if not hwnd:
+            return
+
+        # 點浮窗「中斷」或拖動浮窗唔代表想把文字貼返州州自己；忽略本進程
+        # 所有視窗，亦避免 WA_ShowWithoutActivating 在個別環境失效時污染目標。
+        from utils.clipboard import window_process_id
+
+        pid = window_process_id(hwnd)
+        if not pid or pid == os.getpid():
+            return
+        previous = self._target_hwnd
+        if hwnd != previous:
+            self._target_hwnd = hwnd
+            logger.info("用戶點選新貼上目標視窗: %s → %s", previous, hwnd)
+
     def _init_hotword(self) -> None:
         """初始化熱詞系統。"""
         if not self._config.hotword.enabled:
@@ -672,7 +872,10 @@ class VoiceApp:
 
             # 不顯示主窗口（最小化到托盤）
             tray.show()
-            tray.show_message("CC語音", "已啟動，按住 CapsLock 說話")
+            tray.show_message("CC語音", (
+                f"伺服器模式：http://127.0.0.1:{self._config.server.port}/v1"
+                if self._server_mode else "已啟動，按住 CapsLock 說話"
+            ))
 
             # 設定檔損壞已回退預設值 → 必須讓用戶知道，否則 API Key
             # 憑空消失卻毫無線索（R9）
@@ -687,7 +890,7 @@ class VoiceApp:
             self._init_updater()
 
             # 首次啟動：麥克風測試
-            if not self._config.setup_complete:
+            if not self._config.setup_complete and not self._server_mode:
                 self._show_mic_test()
 
             self._lifecycle.register_shutdown(self._cleanup_gui)
@@ -818,6 +1021,10 @@ class VoiceApp:
             *q_args,
         )
 
+    def _invoke_flow_text(self, method: str, text: str, gen: int) -> None:
+        """排入帶 generation 的 GUI 文字命令，由接收端丟棄舊流程更新。"""
+        self._invoke_gui(method, (str, text), (int, gen))
+
     # ─── Worker registry（shutdown 時 join in-flight workers）────────
 
     def _spawn_worker(
@@ -880,6 +1087,69 @@ class VoiceApp:
             if t.is_alive():
                 logger.warning("背景 worker 未在期限內結束: %s", t.name)
 
+    # ─── 流程中斷（浮窗「中斷」按鈕）───────────────────────
+
+    def _begin_flow(self) -> int:
+        """開一個新流程並配一個新代號（每個流程獨立，唔會被上一個中斷影響）。
+
+        每個頂層流程（新錄音／重新潤色／潤色選取）開頭攞一個代號，之後 worker
+        一路帶住呢個代號；任何時候 `_flow_gen` 唔再等於佢，就代表流程已被
+        中斷／被後續流程取代。
+
+        `+=` 係 load-modify-store，喺 pynput 線程（_on_recording_start）同 GUI
+        主線程（abort_current_flow）都可能執行，唔加鎖會丟失自增 → 兩流程攞同代號。
+        用 _processing_lock 保護（此 lock 本已用於 `_is_processing` 等微秒臨界區）。
+        """
+        with self._processing_lock:
+            self._flow_gen += 1
+            return self._flow_gen
+
+    def _flow_cancelled(self, gen: int) -> bool:
+        """流程代號 gen 仲係唔係當前 active 代號。
+
+        False = 仍係當前流程（未取消）；True = 已被中斷或取代。
+        """
+        return self._flow_gen != gen
+
+    def _begin_recording_flow(self) -> int | None:
+        """原子 claim 錄音流程與 generation，避免同重新潤色互相穿插。"""
+        with self._processing_lock:
+            if self._is_processing or self._is_repolishing or self._is_recording_flow:
+                return None
+            self._flow_gen += 1
+            self._active_flow_gen = self._flow_gen
+            self._is_recording_flow = True
+            return self._flow_gen
+
+    def abort_current_flow(self) -> None:
+        """用戶喺浮窗撳「中斷」→ 取消所有進行中嘅流程並開啟設定頁。
+
+        - bump 代號令所有 in-flight worker（語音／重新潤色／潤色選取）失效
+        - set 獨立 `_abort_event` 令背景批次轉錄亦取消（轉錄唔與錄音互斥，
+          故唔可以用 `_flow_gen`，否則一開新錄音就誤取消轉錄）
+        - 若錄音中，直接 stop_recording（清空緩衝）；之後快捷鍵 release 再 stop
+          只會得空 bytes → 早退，唔會 spawn worker
+        - 唔用 force_release()：佢會觸發完整 _on_recording_stop 流水線，
+          而中斷並唔想處理段音頻
+
+        本方法由 GUI 主線程（浮窗按鈕 click）呼叫；stop_recording 有自己嘅 lock，
+        唔會卡音頻線程。
+        """
+        with self._processing_lock:
+            self._flow_gen += 1                     # 令所有 in-flight 流程失效
+            self._is_processing = False
+            self._is_repolishing = False
+            self._is_recording_flow = False
+        self._abort_event.set()                      # 令背景批次轉錄也取消
+        with self._transcribing_lock:
+            active_transcriber = self._active_transcriber
+        if active_transcriber is not None:
+            active_transcriber.cancel()
+        if self._recorder is not None and self._recorder.is_recording:
+            logger.info("浮窗中斷：停止錄音器")
+            self._recorder.stop_recording()
+        self._invoke_gui("abort_to_settings")
+
     # ─── 錄音回調 ──────────────────────────────────────────
 
     def _on_repolish_activate(self) -> None:
@@ -903,7 +1173,8 @@ class VoiceApp:
         from utils.clipboard import ClipboardManager
 
         # single-flight：防止與錄音/重新潤色併發（不阻塞、不等待）
-        if not self._begin_exclusive():
+        gen = self._begin_exclusive()
+        if gen is None:
             logger.info("已有處理進行中，忽略本次潤色選取文字")
             return
         final_status = "完成"
@@ -911,7 +1182,7 @@ class VoiceApp:
             selected = ClipboardManager.capture_selection()
             if not selected:
                 final_status = ""  # 未偵測到選取文字：唔改動狀態列，淨係托盤氣泡通知
-                self._invoke_gui("notify_warning", (str, "未偵測到選取文字"))
+                self._invoke_flow_text("notify_flow_warning", "未偵測到選取文字", gen)
                 return
             # 只記長度不記內容：選取文字來自使用者當下的剪貼板，可能是密碼
             # 或其他敏感資料，寫進 app.log 等同外洩（使用者常把 log 貼上 issue）
@@ -920,55 +1191,72 @@ class VoiceApp:
             llm_processor, repolish_role = self._build_repolish_processor()
             if llm_processor is None:
                 final_status = "未配置 LLM"
-                self._invoke_gui("set_status", (str, final_status))
+                self._invoke_flow_text("set_flow_status", final_status, gen)
+                return
+            if self._flow_cancelled(gen):
+                final_status = ""
                 return
 
-            self._invoke_gui("set_status", (str, "LLM 處理中..."))
+            self._invoke_flow_text("set_flow_status", "LLM 處理中...", gen)
             result = self._try_llm_polish(
                 selected,
                 role_override=repolish_role,
                 llm_processor=llm_processor,
+                abort_gen=gen,
                 **self._repolish_expectation(),
             )
             polished = result.text
+            if self._flow_cancelled(gen):
+                # 用戶撳「中斷」時 _try_llm_polish 會以 was_stopped 返回（error=
+                # 「潤色逾時」），此處必須先認出「取消」而唔係當「逾時」——否則
+                # 會彈「逾時」誤導提示，且 final_status 錯當「完成」。
+                logger.info("潤色選取文字已取消（代號失效），唔貼出")
+                final_status = ""
+                return
             if result.error == "潤色逾時":
                 # 逾時時 polished 就係原文，照樣 paste 會用純文字覆寫用戶原本
                 # 嘅選取內容（格式、超連結、樣式全丟），零收益純破壞。
                 # 其他失敗（API/網絡）維持既有「貼返原文、唔靜默中斷」行為。
-                self._invoke_gui(
-                    "notify_warning",
-                    (str, "⚠ 潤色選取文字逾時，已保留原本選取內容"),
+                self._invoke_flow_text(
+                    "notify_flow_warning", "⚠ 潤色選取文字逾時，已保留原本選取內容", gen,
                 )
                 return
             if not result.success:
-                self._invoke_gui(
-                    "notify_warning",
-                    (str, "⚠ 潤色選取文字失敗（請檢查網絡或 API Key）"),
+                self._invoke_flow_text(
+                    "notify_flow_warning", "⚠ 潤色選取文字失敗（請檢查網絡或 API Key）", gen,
                 )
 
             logger.info("潤色選取文字結果: %d 個字元", len(polished))
-            self._invoke_gui("append_result", (str, f"[潤色選取] {polished}"))
-            self._invoke_gui(
-                "append_result",
-                (str, self._format_llm_run_line(result, repolish_role)),
+            self._invoke_flow_text("append_flow_result", f"[潤色選取] {polished}", gen)
+            self._invoke_flow_text(
+                "append_flow_result", self._format_llm_run_line(result, repolish_role), gen,
             )
+
+            if self._flow_cancelled(gen):
+                logger.info("潤色選取文字已取消（代號失效），唔貼出")
+                final_status = ""
+                return
 
             restore = self._config.output.restore_clip if self._config else False
             if not ClipboardManager.paste_text(
                 polished, restore=restore, expect_hwnd=self._target_hwnd,
             ):
-                self._invoke_gui(
-                    "notify_warning",
-                    (str, "⚠ 未能自動貼上（視窗已切換或目標拒絕輸入）"
-                          "，結果已喺剪貼板，可手動 Ctrl+V"),
+                self._invoke_flow_text(
+                    "notify_flow_warning",
+                    "⚠ 未能自動貼上（視窗已切換或目標拒絕輸入）"
+                    "，結果已喺剪貼板，可手動 Ctrl+V",
+                    gen,
                 )
         except Exception as err:
             logger.error("潤色選取文字異常: %s", err, exc_info=True)
             final_status = "失敗"
         finally:
-            self._end_exclusive()
-            if final_status:
-                self._invoke_gui("set_status", (str, final_status))
+            # 代號已失效（中斷）→ 獨佔權已由 abort_current_flow 釋放；若同時有
+            # 新流程已 claim，呢度唔可以再 _end_exclusive()（否則破壞 single-flight）。
+            if not self._flow_cancelled(gen):
+                self._end_exclusive()
+            if final_status and not self._flow_cancelled(gen):
+                self._invoke_flow_text("set_flow_status", final_status, gen)
 
     def _repolish_expectation(self) -> dict:
         """重新潤色路徑預期用邊個服務商／模型（空 = 跟主設定）。"""
@@ -1017,6 +1305,17 @@ class VoiceApp:
                 enabled=True,
                 active_provider=repolish_provider,
                 providers=temp_providers,
+                # 重新潤色專用生成參數（同主服務商一模一樣，獨立可調）。
+                # 揀咗獨立供應商先會用呢組值；「與主服務商相同」路徑（上面
+                # repolish_provider 空）照用主參數。
+                temperature=self._config.llm.repolish_temperature,
+                max_tokens=self._config.llm.repolish_max_tokens,
+                top_p=self._config.llm.repolish_top_p,
+                frequency_penalty=self._config.llm.repolish_frequency_penalty,
+                presence_penalty=self._config.llm.repolish_presence_penalty,
+                do_sample=self._config.llm.repolish_do_sample,
+                thinking_depth=self._config.llm.repolish_thinking_depth,
+                extra_params_json=self._config.llm.repolish_extra_params_json,
             )
             processor = LLMProcessor(temp_llm_config)
             if not processor._is_ready():
@@ -1028,7 +1327,9 @@ class VoiceApp:
             return processor, repolish_role
         except Exception as err:
             logger.error("建立重新潤色 LLM 處理器失敗: %s", err)
-            return self._make_fallback_repolish_processor(), repolish_role
+            # 用戶明確指定重新潤色服務商時，建立失敗唔可以靜默改送主服務商；
+            # 供應商係資料去向／隱私邊界，必須明確失敗。
+            return None, repolish_role
 
     def _make_fallback_repolish_processor(self) -> LLMProcessor | None:
         """self._llm 唔可用（總開關關咗，或未建立）時，即場建重新潤色專用處理器。
@@ -1058,7 +1359,7 @@ class VoiceApp:
             logger.error("即場建立重新潤色 LLM 處理器失敗: %s", err)
             return None
 
-    def _begin_exclusive(self) -> bool:
+    def _begin_exclusive(self) -> int | None:
         """
         搶占「重新潤色 / 潤色選取文字」的獨佔權（single-flight）。
 
@@ -1069,10 +1370,15 @@ class VoiceApp:
             True 表示搶到，呼叫者必須在 finally 呼叫 _end_exclusive()
         """
         with self._processing_lock:
-            if self._is_processing or self._is_repolishing:
-                return False
+            if self._is_processing or self._is_repolishing or self._is_recording_flow:
+                return None
             self._is_repolishing = True
-            return True
+            self._flow_gen += 1
+            return self._flow_gen
+
+    def _abort_requested(self) -> bool:
+        """Return whether the current cancellable batch operation was aborted."""
+        return self._abort_event is not None and self._abort_event.is_set()
 
     def _end_exclusive(self) -> None:
         """釋放獨佔權（必須在 finally 呼叫）。"""
@@ -1082,7 +1388,8 @@ class VoiceApp:
     def _run_repolish(self) -> None:
         """背景線程：對 _last_result 重新執行 LLM 潤色並貼上。"""
         # single-flight：搶不到就直接放棄（不阻塞、不等待）
-        if not self._begin_exclusive():
+        gen = self._begin_exclusive()
+        if gen is None:
             logger.info("已有處理進行中，忽略本次重新潤色")
             return
         final_status = "完成"
@@ -1095,32 +1402,47 @@ class VoiceApp:
             llm_processor, repolish_role = self._build_repolish_processor()
             if llm_processor is None:
                 final_status = "未配置 LLM"
-                self._invoke_gui("set_status", (str, final_status))
+                self._invoke_flow_text("set_flow_status", final_status, gen)
+                return
+            if self._flow_cancelled(gen):
+                final_status = ""
                 return
 
-            self._invoke_gui("set_status", (str, "LLM 處理中..."))
+            self._invoke_flow_text("set_flow_status", "LLM 處理中...", gen)
             result = self._try_llm_polish(
                 source,
                 role_override=repolish_role,
                 llm_processor=llm_processor,
+                abort_gen=gen,
                 **self._repolish_expectation(),
             )
             polished = result.text
+            if self._flow_cancelled(gen):
+                logger.info("重新潤色已取消（代號失效），唔貼出")
+                final_status = ""
+                return
             if result.not_configured:
-                self._notify_llm_not_configured()
+                self._notify_llm_not_configured(gen)
             elif not result.success:
-                self._invoke_gui(
-                    "notify_warning",
-                    (str, "⚠ 重新潤色失敗（請檢查網絡或 API Key）"),
+                self._invoke_flow_text(
+                    "notify_flow_warning", "⚠ 重新潤色失敗（請檢查網絡或 API Key）", gen,
                 )
-            self._last_result = polished
+            with self._processing_lock:
+                if self._flow_gen != gen:
+                    final_status = ""
+                    return
+                self._last_result = polished
 
             logger.info("重新潤色結果: %s", polished)
-            self._invoke_gui("append_result", (str, f"[重新潤色] {polished}"))
-            self._invoke_gui(
-                "append_result",
-                (str, self._format_llm_run_line(result, repolish_role)),
+            self._invoke_flow_text("append_flow_result", f"[重新潤色] {polished}", gen)
+            self._invoke_flow_text(
+                "append_flow_result", self._format_llm_run_line(result, repolish_role), gen,
             )
+
+            if self._flow_cancelled(gen):
+                logger.info("重新潤色已取消（貼上前），唔貼出")
+                final_status = ""
+                return
 
             if self._config and self._config.output.paste_mode:
                 from utils.clipboard import ClipboardManager
@@ -1129,17 +1451,22 @@ class VoiceApp:
                     restore=self._config.output.restore_clip,
                     expect_hwnd=self._target_hwnd,
                 ):
-                    self._invoke_gui(
-                        "notify_warning",
-                        (str, "⚠ 未能自動貼上（視窗已切換或目標拒絕輸入）"
-                          "，結果已喺剪貼板，可手動 Ctrl+V"),
+                    self._invoke_flow_text(
+                        "notify_flow_warning",
+                        "⚠ 未能自動貼上（視窗已切換或目標拒絕輸入）"
+                        "，結果已喺剪貼板，可手動 Ctrl+V",
+                        gen,
                     )
         except Exception as err:
             logger.error("重新潤色異常: %s", err, exc_info=True)
             final_status = "失敗"
         finally:
-            self._end_exclusive()
-            self._invoke_gui("set_status", (str, final_status))
+            # 代號已失效（中斷）→ 獨佔權已由 abort_current_flow 釋放；若同時有
+            # 新流程已 claim，呢度唔可以再 _end_exclusive()（否則破壞 single-flight）。
+            if not self._flow_cancelled(gen):
+                self._end_exclusive()
+            if final_status and not self._flow_cancelled(gen):
+                self._invoke_flow_text("set_flow_status", final_status, gen)
 
     def _on_history_reprocess(self, record_id: int, role_id: str) -> None:
         """錄音歷史重新處理：在背景線程對指定記錄重新執行 LLM 潤色。"""
@@ -1197,7 +1524,7 @@ class VoiceApp:
         識別錯誤。第一時間講清楚，他就不用開口。
         """
         with self._processing_lock:
-            busy = self._is_processing or self._is_repolishing
+            busy = self._is_processing or self._is_repolishing or self._is_recording_flow
         if busy:
             logger.info("上一段仍在處理中，拒絕開始新錄音")
             self._invoke_gui("set_status", (str, "上一段處理中"))
@@ -1214,9 +1541,27 @@ class VoiceApp:
         # 用戶沒有切走（U9）
         self._target_hwnd = self._capture_target_window()
 
-        self._recorder.start_recording()
+        # 開新流程代號：中斷／新錄音都會令上一代號失效
+        gen = self._begin_recording_flow()
+        if gen is None:
+            logger.info("準備錄音期間另一流程已取得執行權，取消本次錄音")
+            self._invoke_gui("set_status", (str, "上一段處理中"))
+            return
+
+        try:
+            self._recorder.start_recording()
+        except Exception:
+            with self._processing_lock:
+                if self._flow_gen == gen:
+                    self._is_recording_flow = False
+            raise
+        if self._flow_cancelled(gen):
+            if self._recorder.is_recording:
+                self._recorder.stop_recording()
+            logger.info("錄音啟動期間流程已取消，已立即停止")
+            return
         logger.info("錄音開始")
-        self._invoke_gui("set_status", (str, "錄音中..."))
+        self._invoke_flow_text("set_flow_status", "錄音中...", gen)
 
     def _on_recording_stop(self) -> None:
         """快捷鍵鬆開觸發：停止錄音，交給背景線程處理。
@@ -1230,23 +1575,38 @@ class VoiceApp:
         if self._recorder is None:
             return
 
+        gen = self._active_flow_gen
         audio_bytes = self._recorder.stop_recording()
         duration = len(audio_bytes) / 4 / 16000  # float32 = 4 bytes
 
         if duration < 0.1:
+            with self._processing_lock:
+                current = self._flow_gen == gen
+                if current:
+                    self._is_recording_flow = False
             logger.debug("錄音太短（%.2f 秒），已忽略", duration)
-            self._invoke_gui("set_status", (str, "就緒"))
+            if current:
+                self._invoke_flow_text("set_flow_status", "就緒", gen)
             return
 
         # Atomic check-and-set：同一把鎖內完成「guard 檢查 + 搶占」。
         # 本方法跑在 pynput listener thread（擁有 WH_KEYBOARD_LL 鉤子那條），
         # 所以這段臨界區必須是微秒級 —— 任何 I/O 都不得在持鎖時進行（R7）。
         with self._processing_lock:
-            if self._is_processing or self._is_repolishing:
+            if self._flow_gen != gen:
+                stale = True
+                busy = False
+            elif self._is_processing or self._is_repolishing:
+                stale = False
                 busy = True
             else:
+                stale = False
                 busy = False
+                self._is_recording_flow = False
                 self._is_processing = True
+        if stale:
+            logger.info("停止錄音期間流程已取消，丟棄舊音頻")
+            return
         if busy:
             # _on_recording_start 已擋在前面，走到這裡代表競態。仍要出聲：
             # 靜默丟棄 = 用戶白講一整段還不知道（U5）
@@ -1263,9 +1623,12 @@ class VoiceApp:
         # 在背景線程中處理 ASR + 文字處理 + 熱詞 + LLM + 輸出。
         # spawn 失敗（shutdown 中或 thread.start 例外）必須 reset _is_processing，
         # 否則下次錄音被誤判為「仍在處理」永久卡住。
+        # 喺 spawn 當刻截取 gen（而唔係 worker 之後惰性讀取）：若 worker 未跑，
+        # 用戶已中斷＋開始新錄音，惰性讀取會攞到新代號、誤舊音頻當現行流程處理
+        # （見 design comment：代號只會單調遞增，唔會翻生）。
         try:
             worker = self._spawn_worker(
-                lambda: self._process_audio(audio_bytes),
+                lambda: self._process_audio(audio_bytes, gen=gen),
                 name="voice-worker",
             )
             if worker is None:
@@ -1277,24 +1640,34 @@ class VoiceApp:
                 self._is_processing = False
             raise
 
-    def _process_audio(self, audio_bytes: bytes) -> None:
+    def _process_audio(self, audio_bytes: bytes, gen: int | None = None) -> None:
         """背景線程：完整的語音處理流水線。
 
         ASR 辨識 → 文字後處理 → 熱詞校正 → 過濾噪音 → LLM 潤色 → 輸出。
         所有 GUI 更新透過 _invoke_gui() 回到主線程。
         每個環節記錄耗時和中間結果，方便診斷。
 
+        gen 係開錄音時配嘅流程代號：`_flow_cancelled(gen)` 一變 True（用戶喺
+        浮窗撳「中斷」／已開新錄音）就即刻早退，唔貼低可能屬於上一段嘅原文。
+        gen 為 None 時用 `self._active_flow_gen`（正常由 _on_recording_start 配）。
+
         注意：_is_processing 在 _on_recording_stop 已 atomic 設為 True，
         本方法只負責在 finally 重置回 False。
         """
+        if gen is None:
+            gen = self._active_flow_gen
         timings: dict[str, float] = {}
         rec_duration = len(audio_bytes) / 4 / 16000  # float32 = 4 bytes
         # 終結狀態：成功 → "完成"、失敗 → "失敗"、空結果/過濾 → "就緒"
         final_status = "就緒"
 
         try:
+            if self._flow_cancelled(gen):
+                logger.info("語音處理已取消（代號失效），跳過")
+                return
+
             pipeline_start = time.monotonic()
-            self._invoke_gui("set_status", (str, "識別中..."))
+            self._invoke_flow_text("set_flow_status", "識別中...", gen)
 
             # ── 1. ASR 識別（短音頻一次性 / 長音頻分段）─────
             t = time.monotonic()
@@ -1304,26 +1677,36 @@ class VoiceApp:
                     "長音頻 %.1fs > %.0fs，啟用分段識別",
                     rec_duration, long_threshold,
                 )
-                outcome = self._recognize_long_audio(audio_bytes)
+                outcome = self._recognize_long_audio(audio_bytes, abort_gen=gen)
             else:
-                outcome = self._try_recognize(audio_bytes)
+                outcome = self._try_recognize(audio_bytes, abort_gen=gen)
             timings["ASR"] = time.monotonic() - t
+
+            if self._flow_cancelled(gen):
+                logger.info("語音處理已取消（ASR 後），跳過")
+                return
 
             # ASR 不可用 → 必須讓使用者看見，否則核心功能整個死掉但
             # 狀態列仍顯示「就緒」，使用者只會反覆重講（R4）
             if not outcome.ok:
-                self._last_result = ""
-                self._last_pre_llm_text = ""
-                self._invoke_gui("notify_warning", (str, outcome.message))
-                self._invoke_gui("append_result", (str, outcome.message))
+                with self._processing_lock:
+                    if self._flow_gen != gen:
+                        return
+                    self._last_result = ""
+                    self._last_pre_llm_text = ""
+                self._invoke_flow_text("notify_flow_warning", outcome.message, gen)
+                self._invoke_flow_text("append_flow_result", outcome.message, gen)
                 self._print_timings(rec_duration, timings, final_text=None)
                 final_status = "失敗"
                 return
 
             text = outcome.text
             if not text or not text.strip():
-                self._last_result = ""
-                self._last_pre_llm_text = ""
+                with self._processing_lock:
+                    if self._flow_gen != gen:
+                        return
+                    self._last_result = ""
+                    self._last_pre_llm_text = ""
                 self._print_timings(rec_duration, timings, final_text=None)
                 return
 
@@ -1332,7 +1715,7 @@ class VoiceApp:
 
             # ── 2. 文字後處理 ───────────────────────────────
             t = time.monotonic()
-            self._invoke_gui("set_status", (str, "處理中..."))
+            self._invoke_flow_text("set_flow_status", "處理中...", gen)
             if self._text_processor:
                 text = self._text_processor.process(text)
             timings["文字處理"] = time.monotonic() - t
@@ -1340,7 +1723,7 @@ class VoiceApp:
 
             # ── 3. 熱詞替換 ────────────────────────────────
             t = time.monotonic()
-            self._invoke_gui("set_status", (str, "校正中..."))
+            self._invoke_flow_text("set_flow_status", "校正中...", gen)
             if self._hotword:
                 text = self._hotword.correct(text)
             timings["熱詞"] = time.monotonic() - t
@@ -1350,45 +1733,57 @@ class VoiceApp:
             _NOISE_CHARS = "。，、！？.!?,;：:… \t\n"
             if not text.strip(_NOISE_CHARS):
                 logger.debug("過濾純標點 ASR 結果: %r", text)
-                self._last_result = ""
-                self._last_pre_llm_text = ""
+                with self._processing_lock:
+                    if self._flow_gen != gen:
+                        return
+                    self._last_result = ""
+                    self._last_pre_llm_text = ""
                 self._print_timings(rec_duration, timings, final_text=None)
                 return
 
             # ── 5. LLM 潤色（可選，短文本跳過）──────────────
+            if self._flow_cancelled(gen):
+                logger.info("語音處理已取消（潤色前），跳過")
+                return
+
             min_chars = self._config.llm.min_polish_chars if self._config else LLMConfig().min_polish_chars
             skip_llm = len(text.strip()) < min_chars
             if skip_llm:
                 logger.debug("短文本跳過 LLM: %r (%d 字符，門檻 %d)", text, len(text.strip()), min_chars)
 
-            self._last_pre_llm_text = text
+            with self._processing_lock:
+                if self._flow_gen != gen:
+                    return
+                self._last_pre_llm_text = text
 
             t = time.monotonic()
             if self._config and self._config.llm.enabled and not skip_llm:
-                self._invoke_gui("set_status", (str, "潤色中..."))
-                result = self._try_llm_polish(text)
+                self._invoke_flow_text("set_flow_status", "潤色中...", gen)
+                result = self._try_llm_polish(text, abort_gen=gen)
                 text = result.text
                 timings["LLM"] = time.monotonic() - t
+                if self._flow_cancelled(gen):
+                    # 中斷後唔好彈「潤色逾時」誤導 —— 直接早退
+                    logger.info("語音處理已取消（潤色後），跳過")
+                    return
                 if result.success:
                     if timings["LLM"] > 0.01:
                         logger.info("LLM 潤色後: %s", text)
                 elif result.not_configured:
                     # 「還沒設定」不是失敗：整個 session 只提示一次（U1）
-                    self._notify_llm_not_configured()
+                    self._notify_llm_not_configured(gen)
                 elif result.error == "潤色逾時":
                     # 逾時 → 貼原文 + 專屬提示（逾時後 result.text 就係原文，
                     # 所以用 text 重算出嚟嘅預算同實際用嗰個一致）
                     _to = int(self._polish_stall_for())
-                    self._invoke_gui(
-                        "notify_warning",
-                        (str, f"⚠ 潤色逾時（連續 {_to}s 冇回應），已貼原文"),
+                    self._invoke_flow_text(
+                        "notify_flow_warning", f"⚠ 潤色逾時（連續 {_to}s 冇回應），已貼原文", gen,
                     )
                 else:
                     # A2：潤色失敗唔好靜默 —— 貼出嘅係未潤色原文，彈托盤通知俾用戶知
                     logger.warning("LLM 潤色失敗，貼出未潤色原文（error=%s）", result.error)
-                    self._invoke_gui(
-                        "notify_warning",
-                        (str, "⚠ 潤色失敗，已貼原文（請檢查網絡或 API Key）"),
+                    self._invoke_flow_text(
+                        "notify_flow_warning", "⚠ 潤色失敗，已貼原文（請檢查網絡或 API Key）", gen,
                     )
             else:
                 timings["LLM"] = 0.0  # 未調用 LLM
@@ -1396,21 +1791,25 @@ class VoiceApp:
             # ── 計算總耗時 ──────────────────────────────────
             timings["總計"] = time.monotonic() - pipeline_start
 
-            self._last_result = text
+            with self._processing_lock:
+                if self._flow_gen != gen:
+                    logger.info("語音處理已取消（提交結果前），跳過")
+                    return
+                self._last_result = text
             logger.info("輸出: %s", text)
 
             # 輸出計時摘要（Console + GUI）
             self._print_timings(rec_duration, timings, final_text=text)
 
             # 更新 GUI：結果 + 計時 + 模型/角色資訊
-            self._invoke_gui("append_result", (str, text))
+            self._invoke_flow_text("append_flow_result", text, gen)
             timing_line = self._format_timing_line(rec_duration, timings)
-            self._invoke_gui("append_result", (str, timing_line))
+            self._invoke_flow_text("append_flow_result", timing_line, gen)
 
             # 顯示模型和角色資訊
             model_info_line = self._get_model_role_info()
             if model_info_line:
-                self._invoke_gui("append_result", (str, model_info_line))
+                self._invoke_flow_text("append_flow_result", model_info_line, gen)
 
             # ── 6. 儲存錄音歷史（記錄優先：先落庫，再做輸出）──────────
             #   置於剪貼板輸出之前，確保即使貼上/GUI 環節出錯，記錄都唔會遺失。
@@ -1421,21 +1820,36 @@ class VoiceApp:
                 and rec_duration >= self._config.history.min_duration
             ):
                 try:
-                    llm_text = text if self._config.llm.enabled else ""
-                    role_id = self._config.llm.active_role if self._config.llm.enabled else ""
-                    self._recording_db.insert(
+                    with self._processing_lock:
+                        if self._flow_gen != gen:
+                            logger.info("語音處理已取消（寫入歷史前），跳過")
+                            return
+                        llm_text = text if self._config.llm.enabled else ""
+                        role_id = self._config.llm.active_role if self._config.llm.enabled else ""
+                        model_key = self._config.asr.model
+                        recording_db = self._recording_db
+                    record_id = recording_db.insert(
                         audio_bytes=audio_bytes,
                         duration=rec_duration,
                         asr_text=asr_raw_text,
                         llm_text=llm_text,
                         role_id=role_id,
-                        model_key=self._config.asr.model,
+                        model_key=model_key,
                     )
-                    self._invoke_gui("refresh_history")
+                    if self._flow_cancelled(gen):
+                        recording_db.delete(record_id)
+                        logger.info("語音處理寫入歷史期間被取消，已移除記錄 id=%d", record_id)
+                        return
+                    self._invoke_gui("refresh_flow_history", (int, gen))
                 except Exception as db_err:
                     logger.warning("儲存錄音歷史失敗: %s", db_err)
 
             # ── 7. 透過剪貼板粘貼（輸出，置於記錄之後）──────────────
+            if self._flow_cancelled(gen):
+                # 中斷後唔貼低呢段（可能係上一段被取代嘅音頻）
+                logger.info("語音處理已取消（貼上前），唔貼出結果")
+                return
+
             if self._config and self._config.output.paste_mode:
                 from utils.clipboard import ClipboardManager
                 if not ClipboardManager.paste_text(
@@ -1443,10 +1857,11 @@ class VoiceApp:
                     restore=self._config.output.restore_clip,
                     expect_hwnd=self._target_hwnd,
                 ):
-                    self._invoke_gui(
-                        "notify_warning",
-                        (str, "⚠ 未能自動貼上（視窗已切換或目標拒絕輸入）"
-                          "，結果已喺剪貼板，可手動 Ctrl+V"),
+                    self._invoke_flow_text(
+                        "notify_flow_warning",
+                        "⚠ 未能自動貼上（視窗已切換或目標拒絕輸入）"
+                        "，結果已喺剪貼板，可手動 Ctrl+V",
+                        gen,
                     )
 
             # 流水線完整走到底且 text 非空 → 明確成功
@@ -1457,8 +1872,13 @@ class VoiceApp:
             final_status = "失敗"
         finally:
             with self._processing_lock:
-                self._is_processing = False
-            self._invoke_gui("set_status", (str, final_status))
+                # 代號已失效（中斷）→ 旗標已由 abort_current_flow 清走；若同時
+                # 有新流程已 claim，呢度唔可以再 reset（否則破壞 single-flight）。
+                if not self._flow_cancelled(gen):
+                    self._is_processing = False
+            # 舊 worker 已被中斷／取代時唔可以再排「就緒」覆蓋新流程狀態。
+            if not self._flow_cancelled(gen):
+                self._invoke_flow_text("set_flow_status", final_status, gen)
 
     # ─── 計時工具 ──────────────────────────────────────────
 
@@ -1558,7 +1978,9 @@ class VoiceApp:
         self._asr_restart_attempts = 0
         return True
 
-    def _try_recognize(self, audio_bytes: bytes) -> AsrOutcome:
+    def _try_recognize(
+        self, audio_bytes: bytes, abort_gen: int | None = None,
+    ) -> AsrOutcome:
         """
         發送音頻到 ASR 子進程進行識別。
 
@@ -1583,7 +2005,14 @@ class VoiceApp:
             duration = len(audio_bytes) / 4 / 16000
             timeout = max(30.0, duration * 1.5)
             logger.info("識別中... (%.0f秒音頻, 超時%.0f秒)", duration, timeout)
-            response = self._asr_process.send_and_wait(request, timeout=timeout)
+            response = self._asr_process.send_and_wait(
+                request,
+                timeout=timeout,
+                should_cancel=(
+                    (lambda: self._flow_cancelled(abort_gen))
+                    if abort_gen is not None else None
+                ),
+            )
 
             if response.error:
                 logger.error("ASR 識別錯誤: %s", response.error)
@@ -1596,6 +2025,9 @@ class VoiceApp:
             logger.info("ASR 識別: %s", response.text)
             return AsrOutcome(text=response.text)
 
+        except InterruptedError:
+            logger.info("ASR 識別已取消")
+            return AsrOutcome(text="")
         except TimeoutError:
             logger.error("ASR 識別超時")
             return AsrOutcome(failure=AsrFailure.TIMEOUT)
@@ -1603,7 +2035,9 @@ class VoiceApp:
             logger.error("ASR 識別異常: %s", err, exc_info=True)
             return AsrOutcome(failure=AsrFailure.ERROR, detail=str(err))
 
-    def _recognize_long_audio(self, audio_bytes: bytes) -> AsrOutcome:
+    def _recognize_long_audio(
+        self, audio_bytes: bytes, abort_gen: int | None = None,
+    ) -> AsrOutcome:
         """長音頻分段識別 → 文字拼接。
 
         將 float32 PCM 按 audio.segment_seconds 切片，串行送 ASR 子進程，
@@ -1658,13 +2092,17 @@ class VoiceApp:
         parts: list[str] = []
         last_failure: Optional[AsrOutcome] = None
         for idx, (start, end) in enumerate(slices, 1):
-            self._invoke_gui(
-                "set_status",
-                (str, f"分段識別中 ({idx}/{total_segs})..."),
-            )
+            if abort_gen is not None and self._flow_cancelled(abort_gen):
+                logger.info("長音頻分段識別已取消")
+                return AsrOutcome(text="")
+            status = f"分段識別中 ({idx}/{total_segs})..."
+            if abort_gen is None:
+                self._invoke_gui("set_status", (str, status))
+            else:
+                self._invoke_flow_text("set_flow_status", status, abort_gen)
             seg_arr = audio_arr[start:end]
             seg_bytes = seg_arr.tobytes()  # 已是 float32，無需轉型
-            seg_outcome = self._try_recognize(seg_bytes)
+            seg_outcome = self._try_recognize(seg_bytes, abort_gen=abort_gen)
             if not seg_outcome.ok:
                 last_failure = seg_outcome
                 logger.warning(
@@ -1697,16 +2135,25 @@ class VoiceApp:
             logger.warning("記錄目標視窗失敗: %s", err)
             return 0
 
-    def _notify_llm_not_configured(self) -> None:
+    def _notify_llm_not_configured(self, gen: int | None = None) -> None:
         """LLM 從未配置的一次性引導提示（U1）。
 
         「還沒設定」不是失敗，不該每句話都彈一次，更不該叫用戶去檢查網絡。
         """
-        if self._llm_hint_shown:
-            return
-        self._llm_hint_shown = True
+        if gen is None:
+            if self._llm_hint_shown:
+                return
+            self._llm_hint_shown = True
+        else:
+            with self._processing_lock:
+                if self._flow_gen != gen or self._llm_hint_shown:
+                    return
+                self._llm_hint_shown = True
         logger.info("LLM 未配置，顯示一次性引導提示")
-        self._invoke_gui("notify_warning", (str, self._LLM_NOT_CONFIGURED_HINT))
+        if gen is None:
+            self._invoke_gui("notify_warning", (str, self._LLM_NOT_CONFIGURED_HINT))
+        else:
+            self._invoke_flow_text("notify_flow_warning", self._LLM_NOT_CONFIGURED_HINT, gen)
 
     def _provider_name(self, key: str) -> str:
         """服務商 key → 顯示名（搵唔到就用返 key）。"""
@@ -1716,6 +2163,7 @@ class VoiceApp:
 
     def _notify_actual_llm(
         self, result, expect_provider: str = "", expect_model: str = "",
+        gen: int | None = None,
     ) -> None:
         """實際用嘅服務商／模型同設定唔同就明示告知（U14 擴充）。
 
@@ -1733,12 +2181,15 @@ class VoiceApp:
             logger.warning(
                 "LLM 服務商同設定唔同：設定=%s 實際=%s", expect_provider, used_provider,
             )
-            self._invoke_gui(
-                "notify_warning",
-                (str, f"⚠ 本次潤色由「{self._provider_name(used_provider)}」"
-                      f"（{used_provider}）完成，同設定嘅"
-                      f"「{self._provider_name(expect_provider)}」唔同"),
+            message = (
+                f"⚠ 本次潤色由「{self._provider_name(used_provider)}」"
+                f"（{used_provider}）完成，同設定嘅"
+                f"「{self._provider_name(expect_provider)}」唔同"
             )
+            if gen is None:
+                self._invoke_gui("notify_warning", (str, message))
+            else:
+                self._invoke_flow_text("notify_flow_warning", message, gen)
             return
 
         # 同一個服務商但模型唔同 —— expect_model 為空代表「跟服務商預設」，
@@ -1747,11 +2198,14 @@ class VoiceApp:
             logger.warning(
                 "LLM 模型同設定唔同：設定=%s 實際=%s", expect_model, used_model,
             )
-            self._invoke_gui(
-                "notify_warning",
-                (str, f"⚠ 本次潤色實際用咗模型「{used_model}」，"
-                      f"同設定嘅「{expect_model}」唔同 —— 請到 設定 → LLM 檢查"),
+            message = (
+                f"⚠ 本次潤色實際用咗模型「{used_model}」，"
+                f"同設定嘅「{expect_model}」唔同 —— 請到 設定 → LLM 檢查"
             )
+            if gen is None:
+                self._invoke_gui("notify_warning", (str, message))
+            else:
+                self._invoke_flow_text("notify_flow_warning", message, gen)
 
     @staticmethod
     def _run_meta(result) -> dict:
@@ -1834,6 +2288,8 @@ class VoiceApp:
         self, text: str, role_override: str = "", llm_processor=None,
         timeout_scale: float = 1.0,
         expect_provider: str = "", expect_model: str = "",
+        abort_gen: int | None = None,
+        abort_check: Callable[[], bool] | None = None,
     ):
         """嘗試用 LLM 潤色文字。返回結構化狀態。
 
@@ -1850,6 +2306,8 @@ class VoiceApp:
                            預期唔同就通知用戶 —— 重新潤色有自己嘅服務商設定，
                            一律同主服務商比會永遠誤報或永遠唔報。
             expect_model:  呼叫端預期嘅模型名（空 = 跟服務商預設，唔檢查）。
+            abort_gen:     流程代號。提供時 `should_stop` 會同時檢查「代號失效」
+                           （用戶喺浮窗撳「中斷」），令 LLM 呼叫立即中止。
 
         Returns:
             LLMResultStatus: 結構化狀態（含 success, text, was_processed, error）
@@ -1879,18 +2337,40 @@ class VoiceApp:
             if self._hotword:
                 hotword_ctx = self._hotword.get_similar_context(text)
 
-            self._invoke_gui("set_status", (str, "LLM 處理中..."))
+            if abort_gen is None:
+                self._invoke_gui("set_status", (str, "LLM 處理中..."))
+            else:
+                self._invoke_flow_text("set_flow_status", "LLM 處理中...", abort_gen)
 
             # 逾時保護：停滯（連續冇輸出）或超總時長就停，貼出未潤色原文。
             # 推理模型思考期會持續送 reasoning_content，client 收到就會
             # notify_progress()，所以長思考唔會被誤殺。
-            should_stop = PolishDeadline(
+            deadline = PolishDeadline(
                 stall_seconds=self._polish_stall_for(),
                 total_seconds=self._polish_timeout_for(text, timeout_scale),
             )
+            should_stop = deadline
+            cancel_check = abort_check
+            if abort_gen is not None:
+                prior_cancel = cancel_check
+
+                def combined_cancel() -> bool:
+                    return self._flow_cancelled(abort_gen) or (
+                        prior_cancel is not None and prior_cancel()
+                    )
+
+                cancel_check = combined_cancel
+            if cancel_check is not None:
+                # 用戶喺浮窗撳「中斷」→ 代號失效 → 連 LLM 呼叫一齊立即中止。
+                # 用 _CancelledStop 而唔係包 lambda：client 靠
+                # should_stop.notify_progress() 重置停滯計時，純 lambda 會令推理
+                # 模型思考期又再被誤殺（見 _CancelledStop docstring）。
+                should_stop = _CancelledStop(
+                    deadline, cancel_check,
+                )
             # read timeout 獨立於潤色預算：只用嚟兜「socket 真係死咗」。
             request_timeout = max(
-                should_stop.stall_seconds, self._POLISH_MIN_READ_TIMEOUT,
+                deadline.stall_seconds, self._POLISH_MIN_READ_TIMEOUT,
             )
 
             logger.info("LLM 潤色中...")
@@ -1906,7 +2386,7 @@ class VoiceApp:
             if result.was_stopped:
                 logger.warning(
                     "LLM 潤色逾時（%s），貼出未潤色原文",
-                    should_stop.describe() or "用戶中止",
+                    deadline.describe() or "用戶中止",
                 )
                 return LLMResultStatus(
                     success=False,
@@ -1922,10 +2402,11 @@ class VoiceApp:
                 logger.warning(
                     "LLM 回覆被截斷（max_tokens 不足），貼出未潤色原文",
                 )
-                self._invoke_gui(
-                    "notify_warning",
-                    (str, "潤色結果被截斷，已貼出未潤色原文\n請到 設定 → LLM 調高 Max Tokens"),
-                )
+                message = "潤色結果被截斷，已貼出未潤色原文\n請到 設定 → LLM 調高 Max Tokens"
+                if abort_gen is None:
+                    self._invoke_gui("notify_warning", (str, message))
+                else:
+                    self._invoke_flow_text("notify_flow_warning", message, abort_gen)
                 return LLMResultStatus(
                     success=False,
                     text=text,
@@ -1950,7 +2431,10 @@ class VoiceApp:
             if result.error:
                 error_msg = f"[LLM] {result.error}"
                 logger.warning(error_msg)
-                self._invoke_gui("append_result", (str, error_msg))
+                if abort_gen is None:
+                    self._invoke_gui("append_result", (str, error_msg))
+                else:
+                    self._invoke_flow_text("append_flow_result", error_msg, abort_gen)
                 return LLMResultStatus(
                     success=False,
                     text=text,
@@ -1960,13 +2444,17 @@ class VoiceApp:
                 )
 
             # 實際服務商／模型同設定唔同 → 明示告知（U14）
-            self._notify_actual_llm(result, expect_provider, expect_model)
+            self._notify_actual_llm(result, expect_provider, expect_model, abort_gen)
 
             # 參數容錯警告 → 通知用戶
             if result.warnings:
                 for w in result.warnings:
                     logger.warning(w)
-                    self._invoke_gui("append_result", (str, f"[提示] {w}"))
+                    message = f"[提示] {w}"
+                    if abort_gen is None:
+                        self._invoke_gui("append_result", (str, message))
+                    else:
+                        self._invoke_flow_text("append_flow_result", message, abort_gen)
 
             if result.text and result.text != text:
                 # 只記長度不記內容：呢個函數同時服務「潤色選取文字」，來源係
@@ -1997,7 +2485,10 @@ class VoiceApp:
         except Exception as err:
             logger.error("LLM 潤色失敗: %s", err, exc_info=True)
             error_msg = f"[LLM 異常] {err}"
-            self._invoke_gui("append_result", (str, error_msg))
+            if abort_gen is None:
+                self._invoke_gui("append_result", (str, error_msg))
+            else:
+                self._invoke_flow_text("append_flow_result", error_msg, abort_gen)
             return LLMResultStatus(
                 success=False,
                 text=text,
@@ -2009,12 +2500,16 @@ class VoiceApp:
         """將轉錄文本送入 LLM 優化，保存為 _polished.txt。"""
         _CHUNK_SIZE = 1500
 
+        if self._abort_requested():
+            return None
         self._invoke_gui("set_status", (str, "LLM 優化中..."))
 
         try:
             if len(text) <= _CHUNK_SIZE:
                 result = self._try_llm_polish(
-                    text, timeout_scale=self._FILE_POLISH_TIMEOUT_SCALE,
+                    text,
+                    timeout_scale=self._FILE_POLISH_TIMEOUT_SCALE,
+                    abort_check=self._abort_requested,
                 )
                 # Bug 修復：只有成功時才保存
                 if not result.success:
@@ -2024,6 +2519,9 @@ class VoiceApp:
             else:
                 polished = self._polish_chunked(text, _CHUNK_SIZE)
 
+            if self._abort_requested():
+                logger.info("文件 LLM 優化已取消，唔寫出檔案")
+                return None
             if not polished:
                 logger.info("LLM 優化無變化，跳過保存")
                 self._invoke_gui("append_result", (str, "[LLM 優化] 無變化，跳過保存"))
@@ -2057,7 +2555,9 @@ class VoiceApp:
         sentences = smart_split(text)
         if not sentences:
             return self._try_llm_polish(
-                text, timeout_scale=self._FILE_POLISH_TIMEOUT_SCALE,
+                text,
+                timeout_scale=self._FILE_POLISH_TIMEOUT_SCALE,
+                abort_check=self._abort_requested,
             ).text
 
         chunks: list[str] = []
@@ -2079,9 +2579,11 @@ class VoiceApp:
             # 無 LLM：fallback 到逐段呼叫（保留既有錯誤路徑）
             return "\n".join(
                 self._try_llm_polish(
-                    c, timeout_scale=self._FILE_POLISH_TIMEOUT_SCALE,
+                    c,
+                    timeout_scale=self._FILE_POLISH_TIMEOUT_SCALE,
+                    abort_check=self._abort_requested,
                 ).text
-                for c in chunks
+                for c in chunks if not self._abort_requested()
             )
 
         # 解析當前角色（一次性）
@@ -2108,6 +2610,7 @@ class VoiceApp:
                 max(chunks, key=len), self._FILE_POLISH_TIMEOUT_SCALE,
             ),
             stall_timeout=self._polish_stall_for(),
+            should_cancel=self._abort_requested,
         )
         return "\n".join(polished_parts)
 
@@ -2195,6 +2698,8 @@ class VoiceApp:
                     self._main_window._tray.show_message("CC語音", "ASR 模型未就緒，無法轉錄")
                 self._invoke_gui("on_transcribe_batch_finished")
                 return
+            # 同 claim 放喺同一臨界區，避免中斷剛 set 後被呢度 clear 吞掉。
+            self._abort_event.clear()
             self._is_transcribing = True
         cfg = file_cfg if file_cfg is not None else self._config.file
         # spawn 失敗（shutdown 中或 thread.start 例外）必須 reset _is_transcribing
@@ -2223,11 +2728,21 @@ class VoiceApp:
         transcriber = FileTranscriber(self._asr_process)
         file_cfg = file_cfg if file_cfg is not None else self._config.file
 
+        with self._transcribing_lock:
+            self._active_transcriber = transcriber
+        if self._abort_event.is_set():
+            transcriber.cancel()
+
         any_success = False
         any_failure = False
 
         try:
             for file_path in paths:
+                # 轉錄唔與錄音互斥，唔可以用 `_flow_gen`（否則一開新錄音就誤取消
+                # 成批轉錄）。改用 `_abort_event` —— 只有真「中斷」先會 set。
+                if self._abort_event.is_set():
+                    logger.info("文件轉錄已中斷，停止批次")
+                    break
                 fp_str = str(file_path)
                 logger.info("開始轉錄: %s", file_path)
                 self._invoke_gui("show_progress")
@@ -2250,6 +2765,13 @@ class VoiceApp:
                     logger.error("轉錄例外 %s: %s", file_path, err, exc_info=True)
                     result = None
 
+                if self._abort_event.is_set():
+                    logger.info("文件轉錄已取消：%s", file_path)
+                    self._invoke_gui(
+                        "update_file_status", (str, fp_str), (str, "已取消"),
+                    )
+                    break
+
                 if result and result.text:
                     summary = (
                         f"轉錄完成: {file_path.name} | "
@@ -2268,6 +2790,11 @@ class VoiceApp:
                         polished = self._polish_transcription_text(
                             result.text, file_path,
                         )
+                        if self._abort_event.is_set():
+                            self._invoke_gui(
+                                "update_file_status", (str, fp_str), (str, "已取消"),
+                            )
+                            break
                         if polished:
                             self._invoke_gui("append_result", (str,
                                 f"[LLM 優化] 已保存: {file_path.stem}_polished.txt",
@@ -2287,15 +2814,18 @@ class VoiceApp:
             # iter 3 Bug E：用 lock reset，與 _on_files_dropped 對稱
             with self._transcribing_lock:
                 self._is_transcribing = False
+                if self._active_transcriber is transcriber:
+                    self._active_transcriber = None
             # 批次收尾：解除按鈕忙碌狀態 + 單一可取消 timer 收起進度條
             self._invoke_gui("on_transcribe_batch_finished")
-            if any_success:
-                batch_status = "完成"
-            elif any_failure:
-                batch_status = "失敗"
-            else:
-                batch_status = "就緒"
-            self._invoke_gui("set_status", (str, batch_status))
+            if not self._abort_event.is_set():
+                if any_success:
+                    batch_status = "完成"
+                elif any_failure:
+                    batch_status = "失敗"
+                else:
+                    batch_status = "就緒"
+                self._invoke_gui("set_status", (str, batch_status))
 
     def _apply_config(self, new_config: AppConfig) -> None:
         """應用新配置（從設置窗口）。
@@ -2321,6 +2851,7 @@ class VoiceApp:
         self._config = new_config
         ConfigManager.save(new_config)
         logger.info("配置已更新並保存")
+
 
         # 3. 更新快捷鍵（如果改變了）
         if old_config.shortcut != new_config.shortcut:
@@ -2409,6 +2940,10 @@ class VoiceApp:
         if old_config.ui.show_indicator != new_config.ui.show_indicator:
             self._invoke_gui("rebuild_recording_indicator")
             logger.info("桌面浮窗顯示設定已變更: %s", new_config.ui.show_indicator)
+
+        # 10. 伺服器模式開關／port 變更 → 整個程式重啟（兩種模式初始化路徑唔同）
+        if old_config.server != new_config.server:
+            self._restart_app()
 
     def _apply_config_recreate_asr(self, new_config: AppConfig) -> bool:
         """ASR 模型切換時，stop 舊進程 + _init_asr() 建新進程。

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import tempfile
@@ -44,7 +45,8 @@ def _safe_int(val: object, default: int, minimum: int = 1) -> int:
 
 def _safe_float(val: object, default: float, minimum: float = 0.0) -> float:
     try:
-        return max(minimum, float(val))  # type: ignore[arg-type]
+        parsed = float(val)  # type: ignore[arg-type]
+        return max(minimum, parsed) if math.isfinite(parsed) else default
     except (TypeError, ValueError, OverflowError):
         return default
 
@@ -228,6 +230,16 @@ class LLMConfig:
     # A：額外生成參數（自由 JSON 字串），解析後直接合併入請求 payload，
     # 可覆蓋內建參數 —— 逃生門，畀用戶控制對照表未跟上嘅新模型。
     extra_params_json: str = ""
+    # 重新潤色專用生成參數（同主服務商一模一樣，獨立可調）。揀咗獨立重新潤色
+    # 供應商（repolish_provider 非空）先會使用；「與主服務商相同」路徑照用主參數。
+    repolish_temperature: float = 0.3
+    repolish_max_tokens: int = 1024
+    repolish_top_p: float = 1.0
+    repolish_frequency_penalty: float = 0.0
+    repolish_presence_penalty: float = 0.0
+    repolish_do_sample: bool = True
+    repolish_thinking_depth: str = ""
+    repolish_extra_params_json: str = ""
 
     def __post_init__(self) -> None:
         # frozen=True 下必須用 object.__setattr__ 繞過 setattr 限制
@@ -241,10 +253,35 @@ class LLMConfig:
         )
         # thinking_depth / extra_params_json 由手改 config.json 載入，可能係
         # 物件／陣列／null。下游做 `.strip()`/`.lower()`，非字串會炸 LLM init。
-        if not isinstance(self.thinking_depth, str):
+        valid_thinking = {"", "auto", "off", "low", "medium", "high"}
+        if not isinstance(self.thinking_depth, str) or self.thinking_depth not in valid_thinking:
             object.__setattr__(self, "thinking_depth", "")
         if not isinstance(self.extra_params_json, str):
             object.__setattr__(self, "extra_params_json", "")
+        if (
+            not isinstance(self.repolish_thinking_depth, str)
+            or self.repolish_thinking_depth not in valid_thinking
+        ):
+            object.__setattr__(self, "repolish_thinking_depth", "")
+        if not isinstance(self.repolish_extra_params_json, str):
+            object.__setattr__(self, "repolish_extra_params_json", "")
+        # repolish_* 數值欄位：同主欄位一樣做下限防禦，壞值/非數字 fallback
+        # 到預設，免得手改 config.json 塞進壞值後流入 API payload 撞 400。
+        for name, default, minimum in (
+            ("repolish_temperature", 0.3, 0.0),
+            ("repolish_top_p", 1.0, 0.0),
+            ("repolish_frequency_penalty", 0.0, -2.0),
+            ("repolish_presence_penalty", 0.0, -2.0),
+        ):
+            object.__setattr__(
+                self, name, _safe_float(getattr(self, name), default, minimum),
+            )
+        object.__setattr__(
+            self, "repolish_max_tokens",
+            _safe_int(self.repolish_max_tokens, 1024, 128),
+        )
+        if not isinstance(self.repolish_do_sample, bool):
+            object.__setattr__(self, "repolish_do_sample", True)
 
 
 @dataclass(frozen=True)
@@ -344,6 +381,18 @@ class HistoryConfig:
 
 
 @dataclass(frozen=True)
+class ServerConfig:
+    """伺服器模式：只開本機 OpenAI 兼容 ASR 接口（俾 Spokenly 等調用）"""
+    enabled: bool = False
+    port: int = 18765
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "enabled", bool(self.enabled))
+        port = _safe_int(self.port, 18765, 0)
+        object.__setattr__(self, "port", port if 1024 <= port <= 65535 else 18765)
+
+
+@dataclass(frozen=True)
 class AppConfig:
     """應用總配置（不可變）"""
     version: str = APP_VERSION
@@ -361,6 +410,7 @@ class AppConfig:
     ui: UIConfig = field(default_factory=UIConfig)
     history: HistoryConfig = field(default_factory=HistoryConfig)
     audio: AudioConfig = field(default_factory=AudioConfig)
+    server: ServerConfig = field(default_factory=ServerConfig)
 
 
 # ─── 內部工具函數 ──────────────────────────────────────────
@@ -409,6 +459,7 @@ def _dict_to_config(data: Dict[str, Any]) -> AppConfig:
     ui_data = _safe_section("ui")
     history_data = _safe_section("history")
     audio_data = _safe_section("audio")
+    server_data = _safe_section("server")
 
     # LLM providers: 先用預設值，再覆蓋用戶設定
     user_providers = llm_data.get("providers", {})
@@ -437,6 +488,7 @@ def _dict_to_config(data: Dict[str, Any]) -> AppConfig:
         ui=UIConfig(**_pick_fields(UIConfig, ui_data)),
         history=HistoryConfig(**_pick_fields(HistoryConfig, history_data)),
         audio=AudioConfig(**_pick_fields(AudioConfig, audio_data)),
+        server=ServerConfig(**_pick_fields(ServerConfig, server_data)),
     )
 
 

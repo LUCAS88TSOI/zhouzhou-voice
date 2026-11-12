@@ -52,8 +52,13 @@ def _app(**llm_over):
     app._shutting_down = False
     app._llm_hint_shown = False
     app.gui_calls = []
+    aliases = {
+        "append_flow_result": "append_result",
+        "notify_flow_warning": "notify_warning",
+        "set_flow_status": "set_status",
+    }
     app._invoke_gui = lambda method, *args: app.gui_calls.append(
-        (method, [a[1] for a in args])
+        (aliases.get(method, method), [a[1] for a in args])
     )
     return app
 

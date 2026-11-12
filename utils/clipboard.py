@@ -97,6 +97,10 @@ _GetForegroundWindow = _user32.GetForegroundWindow
 _GetForegroundWindow.argtypes = []
 _GetForegroundWindow.restype = wt.HWND
 
+_GetWindowThreadProcessId = _user32.GetWindowThreadProcessId
+_GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+_GetWindowThreadProcessId.restype = wt.DWORD
+
 # _sensitive_format_ids() 的快取（延遲註冊，避免 import 期做 Win32 呼叫）
 _SENSITIVE_FORMAT_IDS: Optional[frozenset] = None
 
@@ -216,6 +220,19 @@ def foreground_window() -> int:
         return int(_GetForegroundWindow() or 0)
     except Exception as err:  # noqa: BLE001 — 偵測失敗不得癱瘓貼上主功能
         logger.warning("取得前景視窗失敗: %s", err)
+        return 0
+
+
+def window_process_id(hwnd: int) -> int:
+    """取得視窗所屬 process ID；handle 無效或查詢失敗時回 0。"""
+    if not hwnd:
+        return 0
+    try:
+        pid = wt.DWORD()
+        _GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return int(pid.value)
+    except Exception as err:  # noqa: BLE001 — 只用於安全過濾，失敗不得中斷流程
+        logger.warning("取得視窗 process ID 失敗（hwnd=%s）: %s", hwnd, err)
         return 0
 
 

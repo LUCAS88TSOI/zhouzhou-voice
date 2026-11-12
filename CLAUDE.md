@@ -26,6 +26,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 - [docs/AUDIT-2026-08.md](docs/AUDIT-2026-08.md)：全面審查的 53 條發現與修復狀態（必修 R1–R15 已完成，UX 痛點 U1–U23 與優化 O1–O6 待辦）
 - [docs/PLAN-2026-08-23-thinking-params.md](docs/PLAN-2026-08-23-thinking-params.md)：思考深度設定 B+A 混合方案（避免出錯、確定生效）
+- [docs/PLAN-2026-11-12-server-mode.md](docs/PLAN-2026-11-12-server-mode.md)：伺服器模式（俾 Spokenly 調用本機 ASR）
 - 任務計劃一律存成專案內的 md 檔，不用 artifact
 
 ## 測試與驗證

@@ -139,7 +139,10 @@ class TestRepolishWhenGlobalToggleOff:
             va._run_repolish()
 
         mock_chat.assert_called_once()
-        statuses = [c.args[1][1] for c in mock_gui.call_args_list if c.args[0] == "set_status"]
+        statuses = [
+            c.args[1][1] for c in mock_gui.call_args_list
+            if c.args[0] in {"set_status", "set_flow_status"}
+        ]
         assert "未配置 LLM" not in statuses, f"仍然被總開關擋住: {statuses}"
         assert va._last_result == "潤色後文字"
 
@@ -248,7 +251,10 @@ class TestRepolishProcessorEdgeCases:
         with patch.object(va, "_invoke_gui") as mock_gui:
             va._run_repolish()
 
-        statuses = [c.args[1][1] for c in mock_gui.call_args_list if c.args[0] == "set_status"]
+        statuses = [
+            c.args[1][1] for c in mock_gui.call_args_list
+            if c.args[0] in {"set_status", "set_flow_status"}
+        ]
         assert "未配置 LLM" in statuses
         assert va._last_result == "原始文字", "唔應該被靜默改成扮潤色成功"
 
@@ -302,20 +308,16 @@ class TestRepolishProviderOverrideUnchanged:
 
         assert processor is None
 
-    def test_override_failure_falls_back_to_ad_hoc_processor(self):
-        """覆蓋分支建構失敗 → 唔再退返可能唔可用嘅 self._llm，改行
-        _make_fallback_repolish_processor() 即場再試一次（用 active_provider）。"""
+    def test_override_failure_does_not_change_provider(self):
+        """指定服務商建構失敗時不可靜默改送主服務商（資料去向屬隱私邊界）。"""
         cfg = _off_config(repolish_provider="deepseek")
         va = _make_app(cfg, llm_instance=MagicMock(name="existing-llm-should-not-be-used"))
 
-        fallback_processor = MagicMock(name="fallback-processor")
-        with patch(
-            "llm.processor.LLMProcessor",
-            side_effect=[RuntimeError("boom"), fallback_processor],
-        ):
+        with patch("llm.processor.LLMProcessor", side_effect=RuntimeError("boom")) as mock_cls:
             processor, _ = va._build_repolish_processor()
 
-        assert processor is fallback_processor
+        assert processor is None
+        mock_cls.assert_called_once()
 
     def test_override_and_fallback_both_fail_returns_none(self):
         """覆蓋分支同 fallback 都建構失敗 → 優雅返 None，唔向上拋。"""

@@ -100,6 +100,8 @@ def test_render_notes_deepseek_needs_model_choice():
 # ─── 發送測試 dialog（callback 注入）─────────────────────────
 
 def test_dialog_send_test_invokes_callback(qapp):
+    import time
+
     from PySide6.QtWidgets import QApplication
 
     app = QApplication.instance() or QApplication(sys.argv)
@@ -107,16 +109,53 @@ def test_dialog_send_test_invokes_callback(qapp):
 
     calls = []
 
-    def send():
+    def send(_should_cancel):
         calls.append(1)
         return {"status": 200, "thinking_chars": 248, "elapsed": 5.8, "warnings": []}
 
     dlg = LLMInspectorDialog(build_summary(LLMConfig(), "openai", "OpenAI", "gpt-5"), send_test=send)
     dlg._on_send()
 
+    deadline = time.monotonic() + 2.0
+    while "248" not in dlg._result_view.toPlainText() and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+
     assert calls == [1]
     assert "248" in dlg._result_view.toPlainText()
     assert "5.8" in dlg._result_view.toPlainText()
+
+
+def test_dialog_close_cancels_background_send(qapp):
+    import threading
+    import time
+
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication(sys.argv)
+    from gui.widgets.llm_inspector import LLMInspectorDialog
+
+    cancelled = threading.Event()
+
+    def send(should_cancel):
+        deadline = time.monotonic() + 2.0
+        while not should_cancel() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        cancelled.set()
+        return {"status": "已取消", "elapsed": 0.0, "warnings": []}
+
+    dlg = LLMInspectorDialog(
+        build_summary(LLMConfig(), "openai", "OpenAI", "gpt-5"), send_test=send,
+    )
+    dlg._on_send()
+    dlg.reject()
+
+    deadline = time.monotonic() + 1.0
+    while not cancelled.is_set() and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+
+    assert cancelled.is_set()
 
 
 def test_render_result_formats_warnings():

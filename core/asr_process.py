@@ -22,6 +22,7 @@ import queue
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from multiprocessing import Event, Process, Queue
 from pathlib import Path
@@ -218,7 +219,10 @@ class ASRProcess:
             return None
 
     def send_and_wait(
-        self, request: ASRRequest, timeout: float = 30.0
+        self,
+        request: ASRRequest,
+        timeout: float = 30.0,
+        should_cancel: Callable[[], bool] | None = None,
     ) -> ASRResponse:
         """
         發送請求並等待結果（同步操作）。
@@ -229,30 +233,45 @@ class ASRProcess:
         Args:
             request: 識別請求
             timeout: 等待超時（秒）
+            should_cancel: 可選取消檢查；回傳 True 時立即停止等待
 
         Returns:
             ASRResponse
 
         Raises:
             TimeoutError: 等待超時
+            InterruptedError: 呼叫端要求取消
         """
         deadline = time.monotonic() + timeout
-        with self._call_lock:
+        while True:
+            if should_cancel is not None and should_cancel():
+                raise InterruptedError("ASR request cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"ASR 回應超時（{timeout} 秒）")
+            if self._call_lock.acquire(timeout=min(remaining, 0.1)):
+                break
+
+        try:
             self._drain_stale()
             self.send(request)
 
             while True:
+                if should_cancel is not None and should_cancel():
+                    raise InterruptedError("ASR request cancelled")
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(f"ASR 回應超時（{timeout} 秒）")
-                response = self.receive(timeout=remaining)
+                response = self.receive(timeout=min(remaining, 0.1))
                 if response is None:
-                    raise TimeoutError(f"ASR 回應超時（{timeout} 秒）")
+                    continue
                 if response.task_id == request.task_id:
                     return response
                 logger.warning(
                     "丟棄過期 ASR 回應: task_id=%s", response.task_id,
                 )
+        finally:
+            self._call_lock.release()
 
     def _drain_stale(self) -> None:
         """清空 queue_out 中所有過期響應。"""

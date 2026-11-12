@@ -13,11 +13,12 @@ SettingsPanel 是 SettingsDialog 的無框版本，可直接嵌入到任何父 W
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import replace
 from typing import Any, Dict
 
-from PySide6.QtCore import Qt, QTimer, Signal, Slot
+from PySide6.QtCore import Q_ARG, QMetaObject, Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -52,6 +53,7 @@ from utils.config import (
     HotwordConfig,
     LLMConfig,
     OutputConfig,
+    ServerConfig,
     ShortcutConfig,
 )
 from utils.logger import get_logger
@@ -255,6 +257,14 @@ class SettingsPanel(QWidget):
             repolish_provider=self._repolish_provider_combo.currentData() or "",
             repolish_model=self._repolish_model_input.currentText().strip() if self._repolish_provider_combo.currentData() else "",
             repolish_role=self._tab_role.get_repolish_role(),
+            repolish_temperature=round(self._repolish_temperature_spin.value(), 1),
+            repolish_max_tokens=self._repolish_max_tokens_spin.value(),
+            repolish_top_p=round(self._repolish_top_p_spin.value(), 2),
+            repolish_frequency_penalty=round(self._repolish_freq_penalty_spin.value(), 1),
+            repolish_presence_penalty=round(self._repolish_pres_penalty_spin.value(), 1),
+            repolish_do_sample=self._repolish_do_sample_check.isChecked(),
+            repolish_thinking_depth=self._repolish_thinking_combo.currentData() or "",
+            repolish_extra_params_json=self._repolish_extra_params_edit.text().strip(),
             polish_timeout=float(self._polish_timeout_spin.value()),
             min_polish_chars=self._min_polish_chars_spin.value(),
             allow_provider_failover=self._failover_cb.isChecked(),
@@ -314,6 +324,10 @@ class SettingsPanel(QWidget):
             file=self._config.file,
             ui=new_ui,
             audio=new_audio,
+            server=ServerConfig(
+                enabled=self._server_enabled_check.isChecked(),
+                port=self._server_port_spin.value(),
+            ),
         )
 
     # ─────────────────────────────────────────────
@@ -390,6 +404,29 @@ class SettingsPanel(QWidget):
         )
         recording_form.addRow("錄音時長上限：", self._max_recording_spin)
         layout.addWidget(recording_group)
+
+        server_group = QGroupBox("伺服器模式（俾 Spokenly 調用）")
+        server_form = QFormLayout(server_group)
+        self._server_enabled_check = QCheckBox("只提供本機語音識別接口（儲存後自動重啟）")
+        self._server_enabled_check.setToolTip(
+            "開啟後停用錄音、快捷鍵、LLM 潤色，只保留語音模型＋熱詞＋繁體轉換，\n"
+            "喺 127.0.0.1 開一個 OpenAI 兼容接口。"
+        )
+        self._server_port_spin = QSpinBox()
+        self._server_port_spin.setRange(1024, 65535)
+        self._server_url_label = QLabel()
+        self._server_url_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._server_port_spin.valueChanged.connect(
+            lambda port: self._server_url_label.setText(
+                f"Spokenly → 新增供應商 → OpenAI Compatible\n"
+                f"URL：http://127.0.0.1:{port}/v1　Key：隨便填"
+            )
+        )
+        server_form.addRow(self._server_enabled_check)
+        server_form.addRow("Port：", self._server_port_spin)
+        server_form.addRow(self._server_url_label)
+        # 放分頁最頂：模型清單會撐高版面，放底部時細窗口會被遮住睇唔到
+        layout.insertWidget(0, server_group)
 
         return page
 
@@ -652,7 +689,99 @@ class SettingsPanel(QWidget):
         self._repolish_model_input.lineEdit().setPlaceholderText("模型名稱")
         repolish_fields_layout.addRow("模型：", self._repolish_model_input)
 
+        # 重新潤色測試連接（同主服務商可編輯事項一致 —— 用戶回報「重新潤色
+        # 無法進行測試」。揀咗獨立供應商先顯示；「與主服務商相同」時隱藏）。
+        self._repolish_test_btn = QPushButton("測試連接")
+        self._repolish_test_btn.setFixedWidth(100)
+        self._repolish_test_btn.clicked.connect(self._on_repolish_test_connection)
+        self._repolish_test_result_label = QLabel("")
+        self._repolish_test_result_label.setWordWrap(True)
+        self._repolish_test_result_label.setStyleSheet("font-size: 11px;")
+        self._repolish_test_result_label.setTextFormat(Qt.TextFormat.PlainText)
+        repolish_test_row = QHBoxLayout()
+        repolish_test_row.addWidget(self._repolish_test_btn)
+        repolish_test_row.addWidget(self._repolish_test_result_label, stretch=1)
+        repolish_fields_layout.addRow(repolish_test_row)
+
         repolish_layout.addWidget(self._repolish_fields_widget)
+
+        # ── 重新潤色生成參數（同主服務商一模一樣，獨立可調）──
+        #   揀咗獨立重新潤色供應商先顯示；「與主服務商相同」時隱藏成組。
+        self._repolish_params_widget = QWidget()
+        repolish_params_layout = QFormLayout(self._repolish_params_widget)
+        repolish_params_layout.setContentsMargins(0, 0, 0, 0)
+
+        self._repolish_temperature_spin = QDoubleSpinBox()
+        self._repolish_temperature_spin.setRange(0.0, 2.0)
+        self._repolish_temperature_spin.setSingleStep(0.1)
+        self._repolish_temperature_spin.setDecimals(1)
+        repolish_params_layout.addRow("Temperature：", self._repolish_temperature_spin)
+
+        self._repolish_max_tokens_spin = QSpinBox()
+        self._repolish_max_tokens_spin.setRange(128, 4096)
+        self._repolish_max_tokens_spin.setSingleStep(128)
+        repolish_params_layout.addRow("Max Tokens：", self._repolish_max_tokens_spin)
+
+        self._repolish_top_p_spin = QDoubleSpinBox()
+        self._repolish_top_p_spin.setRange(0.0, 1.0)
+        self._repolish_top_p_spin.setSingleStep(0.05)
+        self._repolish_top_p_spin.setDecimals(2)
+        repolish_params_layout.addRow("Top P：", self._repolish_top_p_spin)
+
+        self._repolish_freq_penalty_spin = QDoubleSpinBox()
+        self._repolish_freq_penalty_spin.setRange(-2.0, 2.0)
+        self._repolish_freq_penalty_spin.setSingleStep(0.1)
+        self._repolish_freq_penalty_spin.setDecimals(1)
+        repolish_params_layout.addRow("Frequency Penalty：", self._repolish_freq_penalty_spin)
+
+        self._repolish_pres_penalty_spin = QDoubleSpinBox()
+        self._repolish_pres_penalty_spin.setRange(-2.0, 2.0)
+        self._repolish_pres_penalty_spin.setSingleStep(0.1)
+        self._repolish_pres_penalty_spin.setDecimals(1)
+        repolish_params_layout.addRow("Presence Penalty：", self._repolish_pres_penalty_spin)
+
+        self._repolish_do_sample_check = QCheckBox("啟用隨機採樣 (do_sample)")
+        repolish_params_layout.addRow("", self._repolish_do_sample_check)
+
+        # 思考深度：與主服務商同一組選項（B 內建下拉，見 llm/thinking.py）
+        self._repolish_thinking_combo = QComboBox()
+        for level, label in (
+            ("", "不指定"), ("off", "關閉"), ("low", "低"),
+            ("medium", "中"), ("high", "高"),
+        ):
+            self._repolish_thinking_combo.addItem(label, userData=level)
+        repolish_params_layout.addRow("思考深度：", self._repolish_thinking_combo)
+
+        self._repolish_extra_params_edit = QLineEdit()
+        self._repolish_extra_params_edit.setPlaceholderText(
+            r'{"thinking_budget": 8192, "top_k": 40}'
+        )
+        repolish_params_layout.addRow("額外參數：", self._repolish_extra_params_edit)
+
+        self._repolish_reset_params_btn = QPushButton("恢復預設值")
+        self._repolish_reset_params_btn.setFixedWidth(110)
+        self._repolish_reset_params_btn.setToolTip(
+            "把重新潤色嘅生成參數回復原廠預設。\n"
+            "唔會影響主服務商／API Key／模型／角色設定。"
+        )
+        self._repolish_reset_params_btn.clicked.connect(self._on_reset_repolish_params)
+
+        # 預覽實際請求（同主服務商一致 —— 重新潤色設定有冇生效，未發前先睇到）
+        self._repolish_preview_btn = QPushButton("預覽實際請求")
+        self._repolish_preview_btn.setFixedWidth(110)
+        self._repolish_preview_btn.setToolTip(
+            "顯示重新潤色將送出嘅請求（遮走 API Key）＋預判會唔會被剝走嘅參數。\n"
+            "撳「發送測試」先用真實設定真發一次。"
+        )
+        self._repolish_preview_btn.clicked.connect(self._on_preview_repolish_payload)
+
+        repolish_reset_row = QHBoxLayout()
+        repolish_reset_row.addStretch()
+        repolish_reset_row.addWidget(self._repolish_preview_btn)
+        repolish_reset_row.addWidget(self._repolish_reset_params_btn)
+        repolish_params_layout.addRow(repolish_reset_row)
+
+        repolish_layout.addWidget(self._repolish_params_widget)
 
         layout.addWidget(repolish_group)
         layout.addStretch()
@@ -895,10 +1024,26 @@ class SettingsPanel(QWidget):
             self._repolish_fields_widget.setVisible(False)
         self._repolish_provider_combo.blockSignals(False)
 
+        # 重新潤色生成參數（同主服務商一樣，獨立可調）
+        self._repolish_temperature_spin.setValue(llm.repolish_temperature)
+        self._repolish_max_tokens_spin.setValue(llm.repolish_max_tokens)
+        self._repolish_top_p_spin.setValue(llm.repolish_top_p)
+        self._repolish_freq_penalty_spin.setValue(llm.repolish_frequency_penalty)
+        self._repolish_pres_penalty_spin.setValue(llm.repolish_presence_penalty)
+        self._repolish_do_sample_check.setChecked(llm.repolish_do_sample)
+        ridx = self._repolish_thinking_combo.findData(llm.repolish_thinking_depth)
+        self._repolish_thinking_combo.setCurrentIndex(max(0, ridx))
+        self._repolish_extra_params_edit.setText(llm.repolish_extra_params_json)
+        # 揀咗獨立供應商先顯示成組參數；「與主服務商相同」隱藏
+        self._repolish_params_widget.setVisible(bool(llm.repolish_provider))
+
         # 重新潤色角色（在 RoleTab 中）
         self._tab_role.refresh_repolish_role_combo(llm.repolish_role)
 
         self._max_recording_spin.setValue(config.audio.max_recording_seconds)
+        self._server_enabled_check.setChecked(config.server.enabled)
+        self._server_port_spin.setValue(config.server.port)
+        self._server_port_spin.valueChanged.emit(config.server.port)
 
         out = config.output
         self._paste_mode_check.setChecked(out.paste_mode)
@@ -1251,6 +1396,45 @@ class SettingsPanel(QWidget):
         self._extra_params_edit.setText(d["extra_params_json"])
         logger.info("生成參數已回復預設值")
 
+    @staticmethod
+    def _default_repolish_params() -> dict:
+        """重新潤色生成參數嘅原廠預設值（直接由 LLMConfig 攞，唔手抄）。"""
+        from utils.config import LLMConfig
+
+        fresh = LLMConfig()
+        return {
+            key: getattr(fresh, key)
+            for key in (
+                "repolish_temperature", "repolish_max_tokens", "repolish_top_p",
+                "repolish_frequency_penalty", "repolish_presence_penalty",
+                "repolish_do_sample", "repolish_thinking_depth",
+                "repolish_extra_params_json",
+            )
+        }
+
+    def _on_reset_repolish_params(self) -> None:
+        """一鍵把重新潤色生成參數回復預設（唔碰服務商／Key／模型／角色）。"""
+        from PySide6.QtWidgets import QMessageBox
+
+        if QMessageBox.question(
+            self, "確認重置",
+            "確定把重新潤色嘅生成參數回復預設值？\n"
+            "（服務商、API Key、模型、角色唔會受影響）",
+        ) != QMessageBox.StandardButton.Yes:
+            return
+
+        d = self._default_repolish_params()
+        self._repolish_temperature_spin.setValue(d["repolish_temperature"])
+        self._repolish_max_tokens_spin.setValue(d["repolish_max_tokens"])
+        self._repolish_top_p_spin.setValue(d["repolish_top_p"])
+        self._repolish_freq_penalty_spin.setValue(d["repolish_frequency_penalty"])
+        self._repolish_pres_penalty_spin.setValue(d["repolish_presence_penalty"])
+        self._repolish_do_sample_check.setChecked(d["repolish_do_sample"])
+        ridx = self._repolish_thinking_combo.findData(d["repolish_thinking_depth"])
+        self._repolish_thinking_combo.setCurrentIndex(max(0, ridx))
+        self._repolish_extra_params_edit.setText(d["repolish_extra_params_json"])
+        logger.info("重新潤色生成參數已回復預設值")
+
     def _on_delete_model_history(self) -> None:
         """刪除當前選中的模型歷史記錄（只更新 UI，不修改 live config）。"""
         idx = self._model_input.currentIndex()
@@ -1301,7 +1485,7 @@ class SettingsPanel(QWidget):
         thinking = translate_thinking(provider_key, model, llm.thinking_depth)
         extra = parse_extra_params(llm.extra_params_json)
 
-        def do():
+        def do(should_cancel):
             provider = ProviderInfo(
                 key=provider_key, name=provider_name,
                 api_url=api_url, api_key=api_key,
@@ -1317,10 +1501,110 @@ class SettingsPanel(QWidget):
             t0 = time.monotonic()
             gen, warnings = client.chat_with_warnings(
                 [{"role": "user", "content": "點解天係藍嘅？請用繁體中文答。"}],
-                stream=True, meta=meta,
+                stream=True, meta=meta, should_stop=should_cancel,
             )
             for _ in gen:
-                pass  # 耗盡串流，meta 才填充完（含 reasoning_chars）
+                if should_cancel():
+                    gen.close()
+                    return {
+                        "status": "已取消", "thinking_chars": 0,
+                        "elapsed": time.monotonic() - t0, "warnings": [],
+                    }
+            elapsed = time.monotonic() - t0
+            return {
+                "status": 200,
+                "thinking_chars": meta.get("reasoning_chars", 0),
+                "elapsed": elapsed,
+                "warnings": list(warnings),
+            }
+
+        return do
+
+    def _preview_repolish_fields(self) -> LLMConfig:
+        """由重新潤色參數 UI 讀出生成參數（唔含服務商／Key／Model，preview 用）。"""
+        from utils.config import LLMConfig
+
+        return LLMConfig(
+            temperature=round(self._repolish_temperature_spin.value(), 1),
+            max_tokens=self._repolish_max_tokens_spin.value(),
+            top_p=round(self._repolish_top_p_spin.value(), 2),
+            frequency_penalty=round(self._repolish_freq_penalty_spin.value(), 1),
+            presence_penalty=round(self._repolish_pres_penalty_spin.value(), 1),
+            do_sample=self._repolish_do_sample_check.isChecked(),
+            thinking_depth=self._repolish_thinking_combo.currentData() or "",
+            extra_params_json=self._repolish_extra_params_edit.text().strip(),
+        )
+
+    def _on_preview_repolish_payload(self) -> None:
+        """預覽重新潤色實際會送出嘅請求（遮 Key）＋ 可選真發確認設定有生效。"""
+        from PySide6.QtWidgets import QMessageBox
+
+        from gui.widgets.llm_inspector import LLMInspectorDialog, build_summary
+
+        llm = self._preview_repolish_fields()
+        provider_key = self._repolish_provider_combo.currentData() or (
+            self._config.llm.active_provider if self._config else ""
+        )
+        provider_name = (
+            self._config.llm.providers.get(provider_key, {}).get("name")
+            or provider_key
+        )
+        model = self._repolish_model_input.currentText().strip()
+        if not model:
+            QMessageBox.warning(self, "預覽請求", "請先輸入模型名稱。")
+            return
+        summary = build_summary(llm, provider_key, provider_name, model)
+        dlg = LLMInspectorDialog(
+            summary,
+            send_test=self._make_repolish_send_test(
+                llm, provider_key, provider_name, model,
+            ),
+        )
+        dlg.exec()
+
+    def _make_repolish_send_test(
+        self, llm: LLMConfig, provider_key: str,
+        provider_name: str, model: str,
+    ):
+        """建立「發送測試」callback：用重新潤色參數真發一次串流（同主對稱）。"""
+        from llm.client import LLMClient
+        from llm.provider import ProviderInfo
+        from llm.thinking import translate_thinking
+        from utils.config import parse_extra_params
+
+        api_url = self._repolish_api_url_input.text().strip()
+        api_key = self._repolish_api_key_input.text().strip()
+        if not api_url or not api_key or not model:
+            return None
+
+        thinking = translate_thinking(provider_key, model, llm.thinking_depth)
+        extra = parse_extra_params(llm.extra_params_json)
+
+        def do(should_cancel):
+            provider = ProviderInfo(
+                key=provider_key, name=provider_name,
+                api_url=api_url, api_key=api_key,
+                model=model, enabled=True,
+            )
+            client = LLMClient(
+                provider, temperature=llm.temperature, max_tokens=llm.max_tokens,
+                top_p=llm.top_p, frequency_penalty=llm.frequency_penalty,
+                presence_penalty=llm.presence_penalty, do_sample=llm.do_sample,
+                thinking_params=thinking.params, extra_params=extra,
+            )
+            meta: dict[str, Any] = {}
+            t0 = time.monotonic()
+            gen, warnings = client.chat_with_warnings(
+                [{"role": "user", "content": "點解天係藍嘅？請用繁體中文答。"}],
+                stream=True, meta=meta, should_stop=should_cancel,
+            )
+            for _ in gen:
+                if should_cancel():
+                    gen.close()
+                    return {
+                        "status": "已取消", "thinking_chars": 0,
+                        "elapsed": time.monotonic() - t0, "warnings": [],
+                    }
             elapsed = time.monotonic() - t0
             return {
                 "status": 200,
@@ -1417,6 +1701,102 @@ class SettingsPanel(QWidget):
             )
         finally:
             self._test_btn.setEnabled(True)
+
+    def _on_repolish_test_connection(self) -> None:
+        """用重潤色供應商嘅設定測試 LLM API 連接（同主服務商對稱）。
+
+        讀取 repolish_field_widget 內嘅 URL／Key／Model —— 揀咗獨立供應商先
+        顯示、先會撳到。URL／Key 喺「與主服務商相同」時唔可編輯，但揀咗獨立
+        供應商時只讀自 providers[repolish_provider]。
+        """
+        api_key = self._repolish_api_key_input.text().strip()
+        model = self._repolish_model_input.currentText().strip()
+        api_url = self._repolish_api_url_input.text().strip()
+
+        if not api_key:
+            self._repolish_test_result_label.setStyleSheet(
+                "font-size: 11px; color: #d32f2f;"
+            )
+            self._repolish_test_result_label.setText("請先輸入 API Key")
+            return
+        if not api_url:
+            self._repolish_test_result_label.setStyleSheet(
+                "font-size: 11px; color: #d32f2f;"
+            )
+            self._repolish_test_result_label.setText("服務商 API URL 為空")
+            return
+        if not model:
+            self._repolish_test_result_label.setStyleSheet(
+                "font-size: 11px; color: #d32f2f;"
+            )
+            self._repolish_test_result_label.setText("請先輸入模型名稱")
+            return
+
+        self._repolish_test_btn.setEnabled(False)
+        self._repolish_test_result_label.setStyleSheet("font-size: 11px; color: #888;")
+        self._repolish_test_result_label.setText("正在測試...")
+        provider_key = self._repolish_provider_combo.currentData() or (
+            self._config.llm.active_provider if self._config else ""
+        )
+
+        threading.Thread(
+            target=self._run_repolish_test,
+            args=(api_url, api_key, model, provider_key, True),
+            daemon=True,
+            name="repolish-connection-test",
+        ).start()
+
+    def _run_repolish_test(
+        self, api_url: str, api_key: str, model: str,
+        provider_key: str = "", dispatch: bool = False,
+    ) -> None:
+        """執行重潤色連接測試；產品路徑在 worker 做 I/O，再排回 GUI。"""
+        try:
+            from llm.client import LLMClient
+            from llm.provider import ProviderInfo
+
+            if not provider_key and not dispatch:
+                provider_key = self._repolish_provider_combo.currentData() or (
+                    self._config.llm.active_provider if self._config else ""
+                )
+            provider = ProviderInfo(
+                key=provider_key,
+                name="test",
+                api_url=api_url,
+                api_key=api_key,
+                model=model,
+                enabled=True,
+            )
+            client = LLMClient(provider, timeout=10)
+            success, message, elapsed = client.test_connection(timeout=10)
+
+            secs = f"{'⚡' if success else '⏱'} {elapsed:.2f} 秒"
+            color = "#4CAF50" if success else "#d32f2f"
+            result_text = f"{secs}｜{message}"
+
+        except Exception as err:
+            from utils.secrets import redact
+            color = "#d32f2f"
+            result_text = redact(f"測試異常：{err}", api_key)
+
+        if dispatch:
+            try:
+                QMetaObject.invokeMethod(
+                    self, "_finish_repolish_test", Qt.ConnectionType.QueuedConnection,
+                    Q_ARG(str, color), Q_ARG(str, result_text),
+                )
+            except RuntimeError:
+                pass  # panel 已關閉
+        else:
+            self._finish_repolish_test(color, result_text)
+
+    @Slot(str, str)
+    def _finish_repolish_test(self, color: str, text: str) -> None:
+        self._repolish_test_result_label.setStyleSheet(
+            f"font-size: 11px; color: {color};"
+        )
+        self._repolish_test_result_label.setText(text)
+        self._repolish_test_btn.setEnabled(True)
 
     def _on_benchmark_clicked(self) -> None:
         """打開批量測速對話框：勾選模型 → 批量測試 → 按最快排序。"""
@@ -1520,3 +1900,5 @@ class SettingsPanel(QWidget):
                 list(provider.get("model_history", [])),
                 self._resolve_repolish_model(self._config.llm, provider_key),
             )
+        # 重新潤色生成參數：揀咗獨立供應商先顯示
+        self._repolish_params_widget.setVisible(bool(provider_key))

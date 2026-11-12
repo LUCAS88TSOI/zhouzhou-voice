@@ -18,7 +18,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from llm.thinking import ThinkingTranslation, translate_thinking
+from llm.thinking import translate_thinking
 
 
 # ─── B：思考深度翻譯層 ──────────────────────────────────────
@@ -81,7 +81,6 @@ def test_deepseek_official_needs_model_choice():
 # ─── A：額外生成參數 ────────────────────────────────────────
 
 def test_extra_params_json_parsed():
-    from utils.config import AppConfig, LLMConfig
     from utils.config import parse_extra_params
 
     parsed = parse_extra_params('{"thinking_budget": 8192, "top_k": 40}')
@@ -173,6 +172,32 @@ def test_siliconflow_chat_model_sends_nothing():
     assert not t.supported
 
 
+def test_siliconflow_builtin_thinking_model_sends_nothing():
+    """DeepSeek-V3.1-Terminus 係內建思考版 —— 再送 enable_thinking 會令模型
+    將成段輸出寫晒落 reasoning_content、正式 content 由頭到尾保持空，程式
+    收唔到任何 content → 誤報「LLM 回應為空」（2026-08-25 實測：19 個 chunk
+    全部 reasoning_content，content 空，finish_reason=stop）。對呢類模型，
+    translate_thinking 唔准送 enable_thinking，用 note 教用戶用「額外參數」
+    逃生門精細控制。"""
+    t = translate_thinking(
+        "siliconflow", "Pro/deepseek-ai/DeepSeek-V3.1-Terminus", "low",
+    )
+    assert t.params == {}, (
+        "內建思考版再開 enable_thinking → content 全空 → 誤報「回應為空」"
+    )
+    assert not t.supported
+    assert "內建思考" in t.note or "本身" in t.note
+
+
+def test_siliconflow_terminus_off_is_noop():
+    """內建思考版嘅「關閉」都唔洗送 enable_thinking:false —— 關唔到、
+    送咗反而可能被靜默剝走。一律唔送。"""
+    t = translate_thinking(
+        "siliconflow", "Pro/deepseek-ai/DeepSeek-V3.1-Terminus", "off",
+    )
+    assert t.params == {}
+
+
 def test_to_payload_pops_excluded_overridden_builtin():
     """剝除 A 覆蓋嘅內建參數後，唔可以又出返內建值（重試要真係剝走）。"""
     from llm.client import ChatRequest
@@ -215,3 +240,16 @@ def test_config_guards_non_string_fields():
     cfg = LLMConfig(thinking_depth={"x": 1}, extra_params_json=123)
     assert cfg.thinking_depth == ""
     assert cfg.extra_params_json == ""
+
+
+def test_config_guards_unknown_thinking_depth():
+    """手改配置的未知值要退回自動，不能在參數對照表觸發 KeyError。"""
+    from utils.config import LLMConfig
+
+    assert LLMConfig(thinking_depth="ultra").thinking_depth == ""
+
+
+def test_translate_unknown_thinking_depth_sends_nothing():
+    translated = translate_thinking("openai", "gpt-5", "ultra")
+    assert translated.params == {}
+    assert translated.supported is False

@@ -16,6 +16,15 @@ APP_NAME = "CCVoice"
 REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
+def _startup_argv() -> list[str]:
+    """同 `_startup_command()`，但回傳未加引號嘅 argv（俾 subprocess 用）。"""
+    if IS_PACKAGED:
+        return [str(Path(sys.executable).resolve())]
+    interpreter = Path(sys.executable).resolve()
+    pythonw = interpreter.with_name("pythonw.exe")
+    return [str(pythonw if pythonw.exists() else interpreter), str((APP_ROOT / "main.py").resolve())]
+
+
 def _startup_command() -> str:
     """組出寫入註冊表 Run 的完整啟動指令（已加引號，含必要參數）。
 
@@ -25,14 +34,7 @@ def _startup_command() -> str:
     修復前只寫入 sys.executable，在原始碼模式下等同裸 python.exe（無腳本參數），
     開機只會彈出一個空的 Python 互動視窗而不啟動本程式。
     """
-    if IS_PACKAGED:
-        return f'"{Path(sys.executable).resolve()}"'
-
-    interpreter = Path(sys.executable).resolve()
-    pythonw = interpreter.with_name("pythonw.exe")
-    if pythonw.exists():
-        interpreter = pythonw
-    return f'"{interpreter}" "{(APP_ROOT / "main.py").resolve()}"'
+    return " ".join(f'"{arg}"' for arg in _startup_argv())
 
 
 def is_startup_enabled() -> bool:

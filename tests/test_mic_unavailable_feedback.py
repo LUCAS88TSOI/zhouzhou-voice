@@ -163,7 +163,8 @@ class TestRecordingStartFeedback:
 
         recorder.start_recording.assert_called_once()
         status_text = next(
-            c.args[1][1] for c in va._invoke_gui.call_args_list if c.args[0] == "set_status"
+            c.args[1][1] for c in va._invoke_gui.call_args_list
+            if c.args[0] in {"set_status", "set_flow_status"}
         )
         assert status_text == "錄音中..."
 

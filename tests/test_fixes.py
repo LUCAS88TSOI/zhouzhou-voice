@@ -344,9 +344,10 @@ def test_history_saved_before_paste_in_process_audio():
     except ImportError:
         return  # 依賴不可用 — 優雅跳過
     src = inspect.getsource(VoiceApp._process_audio)
-    assert "_recording_db.insert" in src
+    insert_call = "recording_db.insert"
+    assert insert_call in src
     assert "paste_text" in src
-    assert src.index("_recording_db.insert") < src.index("paste_text"), \
+    assert src.index(insert_call) < src.index("paste_text"), \
         "錄音歷史必須喺剪貼板輸出之前保存，避免輸出環節出錯累及記錄"
 
 

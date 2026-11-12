@@ -565,6 +565,35 @@ def _build_context_prefix(
     return "\n".join(lines) + "\n"
 
 
+class _CancellationDeadline:
+    """保留 PolishDeadline 介面，同時加入外部取消檢查。"""
+
+    def __init__(self, deadline: PolishDeadline, should_cancel: Callable[[], bool]) -> None:
+        self._deadline = deadline
+        self._should_cancel = should_cancel
+
+    def __call__(self) -> bool:
+        return self._should_cancel() or self._deadline()
+
+    def notify_progress(self) -> None:
+        self._deadline.notify_progress()
+
+    @property
+    def reason(self) -> str:
+        return self._deadline.reason
+
+    @property
+    def stall_seconds(self) -> float:
+        return self._deadline.stall_seconds
+
+    @property
+    def total_seconds(self) -> float:
+        return self._deadline.total_seconds
+
+    def describe(self) -> str:
+        return self._deadline.describe()
+
+
 def polish_transcription_with_context(
     chunks: List[str],
     llm_processor,
@@ -572,6 +601,7 @@ def polish_transcription_with_context(
     on_chunk_start: Optional[Callable[[int, int], None]] = None,
     request_timeout: Optional[float] = None,
     stall_timeout: Optional[float] = None,
+    should_cancel: Optional[Callable[[], bool]] = None,
 ) -> List[str]:
     """
     對多段轉錄文本做 LLM 潤色，段間以滑動窗口（N=2）注入上下文。
@@ -613,6 +643,9 @@ def polish_transcription_with_context(
 
     total = len(chunks)
     for idx, raw in enumerate(chunks):
+        if should_cancel is not None and should_cancel():
+            logger.info("分段 LLM 優化已取消")
+            break
         if on_chunk_start is not None:
             try:
                 on_chunk_start(idx, total)
@@ -635,9 +668,13 @@ def polish_transcription_with_context(
             should_stop = PolishDeadline(
                 stall_seconds=stall, total_seconds=request_timeout,
             )
+            if should_cancel is not None:
+                should_stop = _CancellationDeadline(should_stop, should_cancel)
             # read timeout 只兜「socket 真係死咗」，唔可以攞總預算做 socket
             # 死線 —— 首字延遲長過預算就必定失敗（見 llm/deadline.py）。
             read_timeout = max(stall, _MIN_READ_TIMEOUT)
+        elif should_cancel is not None:
+            should_stop = _CancellationDeadline(PolishDeadline(0.0, 0.0), should_cancel)
 
         try:
             result = llm_processor.process(
@@ -749,9 +786,14 @@ class FileTranscriber:
         Returns:
             TranscribeResult 或 None（失敗/取消時）
         """
-        self._cancel_event.clear()
         file_path = Path(file_path)
         start_time = time.monotonic()
+
+        if self.is_cancelled:
+            logger.info("文件轉錄已取消：略過 %s", file_path)
+            if on_progress:
+                on_progress(1.0, "已取消")
+            return None
 
         # ── 1. 前置檢查 ──
         # 所有早退路徑都呼叫 on_progress(1.0, ...) 終結進度，避免 MainWindow
@@ -835,6 +877,12 @@ class FileTranscriber:
                 segment_results, self._seg_overlap,
             )
 
+            if self.is_cancelled:
+                logger.info("轉錄在合併結果期間取消")
+                if on_progress:
+                    on_progress(1.0, "已取消")
+                return None
+
             elapsed = time.monotonic() - start_time
             logger.info(
                 "轉錄完成: %d 段, %.1f 秒音頻, 耗時 %.1f 秒",
@@ -858,21 +906,44 @@ class FileTranscriber:
             writer = OutputWriter(merged_tokens, merged_timestamps)
 
             base_path = file_path.with_suffix("")
+            saved_paths: list[Path] = []
+
+            def cancelled_during_save() -> bool:
+                if not self.is_cancelled:
+                    return False
+                for saved_path in saved_paths:
+                    saved_path.unlink(missing_ok=True)
+                logger.info("轉錄在保存文件期間取消，已移除 %d 個輸出", len(saved_paths))
+                if on_progress:
+                    on_progress(1.0, "已取消")
+                return True
 
             if save_txt:
+                if cancelled_during_save():
+                    return None
                 txt_path = _unique_path(base_path.with_suffix(".txt"))
                 writer.save_txt(txt_path)
+                saved_paths.append(txt_path)
                 logger.info("已保存: %s", txt_path.name)
 
             if save_json:
+                if cancelled_during_save():
+                    return None
                 json_path = _unique_path(base_path.with_suffix(".json"))
                 writer.save_json(json_path)
+                saved_paths.append(json_path)
                 logger.info("已保存: %s", json_path.name)
 
             if save_srt:
+                if cancelled_during_save():
+                    return None
                 srt_path = _unique_path(base_path.with_suffix(".srt"))
                 writer.save_srt(srt_path)
+                saved_paths.append(srt_path)
                 logger.info("已保存: %s", srt_path.name)
+
+            if cancelled_during_save():
+                return None
 
             if on_progress:
                 on_progress(1.0, f"轉錄完成 ({elapsed:.1f} 秒)")
@@ -927,7 +998,22 @@ class FileTranscriber:
                 stderr=subprocess.PIPE,
                 creationflags=_get_creation_flags(),
             )
-            _, stderr_data = process.communicate(timeout=3600)
+            deadline = time.monotonic() + 3600
+            while True:
+                if self.is_cancelled:
+                    process.kill()
+                    process.communicate()
+                    logger.info("文件轉錄已取消：終止 FFmpeg 音頻提取")
+                    Path(tmp_path).unlink(missing_ok=True)
+                    return None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, 3600)
+                try:
+                    _, stderr_data = process.communicate(timeout=min(remaining, 0.1))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
 
             if process.returncode != 0:
                 err_msg = stderr_data.decode("utf-8", errors="replace")
@@ -1017,7 +1103,11 @@ class FileTranscriber:
                     offset=offset,
                 )
 
-                response = self._asr.send_and_wait(request, timeout=120.0)
+                response = self._asr.send_and_wait(
+                    request,
+                    timeout=120.0,
+                    should_cancel=lambda: self.is_cancelled,
+                )
 
                 if response.error:
                     logger.warning(
@@ -1039,6 +1129,9 @@ class FileTranscriber:
                         "段 %d 結果: %s", idx + 1, response.text[:50],
                     )
 
+            except InterruptedError:
+                logger.info("文件轉錄已取消：停止等待 ASR 分段結果")
+                break
             except TimeoutError:
                 logger.warning("段 %d 識別超時", idx + 1)
             except Exception as err:

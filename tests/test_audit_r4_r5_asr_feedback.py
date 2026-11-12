@@ -123,14 +123,14 @@ class TestProcessAudioSurfacesAsrFailure:
 
         calls: list[tuple] = []
         app._invoke_gui = lambda method, *a: calls.append((method, a))
-        app._try_recognize = lambda b: AsrOutcome(failure=AsrFailure.NOT_READY)
+        app._try_recognize = lambda b, abort_gen=None: AsrOutcome(failure=AsrFailure.NOT_READY)
 
         app._process_audio(b"\x00" * 64000)
 
-        warned = [c for c in calls if c[0] == "notify_warning"]
+        warned = [c for c in calls if c[0] in {"notify_warning", "notify_flow_warning"}]
         assert warned, "R4: ASR 失敗必須彈托盤通知"
 
-        statuses = [c[1][0][1] for c in calls if c[0] == "set_status"]
+        statuses = [c[1][0][1] for c in calls if c[0] in {"set_status", "set_flow_status"}]
         assert statuses[-1] == "失敗", f"R4: 最終狀態應為「失敗」，實際 {statuses[-1]}"
 
     def test_empty_speech_stays_quiet(self) -> None:
@@ -153,12 +153,12 @@ class TestProcessAudioSurfacesAsrFailure:
 
         calls: list[tuple] = []
         app._invoke_gui = lambda method, *a: calls.append((method, a))
-        app._try_recognize = lambda b: AsrOutcome(text="")
+        app._try_recognize = lambda b, abort_gen=None: AsrOutcome(text="")
 
         app._process_audio(b"\x00" * 64000)
 
-        assert not [c for c in calls if c[0] == "notify_warning"]
-        statuses = [c[1][0][1] for c in calls if c[0] == "set_status"]
+        assert not [c for c in calls if c[0] in {"notify_warning", "notify_flow_warning"}]
+        statuses = [c[1][0][1] for c in calls if c[0] in {"set_status", "set_flow_status"}]
         assert statuses[-1] == "就緒"
 
 
