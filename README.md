@@ -1,29 +1,39 @@
 # ZhouZhou Voice / 州州語音
 
-Windows 離線語音輸入工具 — 按住快捷鍵說話，鬆開即輸入文字。
+Voice typing for Windows 10 and 11. Hold CapsLock, speak, and release: your words appear in the app you are using. Speech recognition runs on your own PC.
 
-基於本地 AI 模型（sherpa-onnx + SenseVoice），完全離線運行，無需網路，保護隱私。
+**[Download for Windows](https://github.com/LUCAS88TSOI/zhouzhou-voice-releases/releases/latest/download/zhouzhou-voice-latest-win64.zip)** (ZIP, about 400 MB) · [All versions](https://github.com/LUCAS88TSOI/zhouzhou-voice-releases/releases)
+
+![Main window with recognized text in Cantonese, English and Mandarin](docs/images/main-window.png)
+
+A small indicator shows that it is recording:
+
+![Recording indicator](docs/images/recording.png)
+
+- Recognizes Cantonese, Mandarin, English, Japanese and Korean
+- Custom hotwords for names and technical terms
+- Optional LLM polishing through an OpenAI-compatible API. When it is on, the recognized text is sent to the provider you set.
+- Transcribes audio and video files to SRT, TXT or JSON
 
 ---
+
+Windows 語音輸入工具。按住 CapsLock 說話，鬆開即輸入文字，語音識別在本機執行。
 
 ## 功能特色
 
-- **完全離線** — 語音識別在本機運行，不傳任何資料到網路
-- **中英混合識別** — 自動識別中文和英文，無需切換語言
-- **智能熱詞** — 自定義術語（人名、專有名詞），提升識別準確率
-- **LLM 潤色**（可選） — 接入 OpenAI 兼容 API，將口語自動轉書面語
-- **文件轉錄** — 拖放音視頻文件，輸出 SRT 字幕 / TXT / JSON
-- **系統托盤** — 背景運行，不占畫面空間
+- **本機識別**：語音識別不需要網路
+- **多語言**：支援廣東話、普通話、英文、日文、韓文，可中英夾雜
+- **自訂熱詞**：加入人名和專有名詞，提升識別準確率
+- **LLM 潤色**（可選）：把口語改成書面語。開啟後，識別出的文字會傳送到你設定的服務商
+- **文件轉錄**：拖放音訊或影片，輸出 SRT、TXT 或 JSON
 
----
+## 快速開始
 
-## 快速開始（使用打包好的 exe）
+1. [下載最新版 ZIP](https://github.com/LUCAS88TSOI/zhouzhou-voice-releases/releases/latest/download/zhouzhou-voice-latest-win64.zip) 並解壓縮
+2. 執行 `zhouzhou-voice.exe`，程式會縮到系統托盤（螢幕右下角時鐘旁）
+3. 長按 CapsLock 說話，放開即輸入文字
 
-1. 進入 `dist\main.dist\` 資料夾
-2. 確認 `models\sensevoice\model.onnx` 和 `tokens.txt` 存在
-3. 雙擊 `zhouzhou-voice.exe`（或桌面捷徑）
-4. 程式會縮到系統托盤（螢幕右下角時鐘旁）
-5. **長按 CapsLock 說話，放開即輸入文字**
+Windows 如顯示安全提示，請看下方「常見問題」。
 
 ### 使用方式
 
