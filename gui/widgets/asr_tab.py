@@ -53,6 +53,7 @@ class ASRModelTab(QWidget):
     # 跨線程安全 Signal（背景下載線程 → 主線程 UI 更新）
     _sig_progress = Signal(str, int)        # (model_key, percent 0-100)
     _sig_done = Signal(str, bool, str)      # (model_key, success, error_message)
+    model_changed = Signal(str)
 
     def __init__(
         self,
@@ -91,42 +92,24 @@ class ASRModelTab(QWidget):
 
     def refresh_models(self) -> None:
         """重新掃描磁碟，刷新已安裝/可下載列表與 UI。"""
+        prev_key = self.get_selected_model_key()
         self._installed = get_installed_models(self._models_dir)
         self._downloadable = get_downloadable_models(self._models_dir)
 
-        # 刷新已安裝 combo
-        prev_key = self.get_selected_model_key()
-        self._model_combo.blockSignals(True)
-        self._model_combo.clear()
-        for m in self._installed:
-            self._model_combo.addItem(m.name, m.key)
-        if not self._installed:
-            self._model_combo.addItem("（未偵測到已安裝模型）")
-            self._model_combo.setEnabled(False)
-        else:
-            self._model_combo.setEnabled(True)
-        self._model_combo.blockSignals(False)
-
-        # 嘗試還原選中
-        restored = False
-        for i, m in enumerate(self._installed):
-            if m.key == prev_key:
-                self._model_combo.setCurrentIndex(i)
-                self._refresh_detail(m)
-                restored = True
-                break
-        if not restored and self._installed:
-            self._model_combo.setCurrentIndex(0)
-            self._refresh_detail(self._installed[0])
+        self._populate_installed()
+        self._select_current_model(prev_key)
 
         # 重建下載列表
         self._rebuild_download_list()
+        self.model_changed.emit(self.get_selected_model_key())
+
+    def add_model_settings(self, widget: QWidget) -> None:
+        self.layout().insertWidget(2, widget)
 
     # ─── UI 建構 ───────────────────────────────────────
 
     def _setup_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setSpacing(10)
+        layout = QVBoxLayout(self, spacing=10)
 
         # ── 當前使用模型 ──────────────────────────
         active_group = QGroupBox("當前使用的語音識別模型")
@@ -136,23 +119,15 @@ class ASRModelTab(QWidget):
         combo_row = QHBoxLayout()
         combo_label = QLabel("選擇模型：")
         combo_label.setFont(QFont("Microsoft YaHei", 10))
-        self._model_combo = QComboBox()
-        self._model_combo.setMinimumWidth(260)
-        for m in self._installed:
-            self._model_combo.addItem(m.name, m.key)
-
-        if not self._installed:
-            self._model_combo.addItem("（未偵測到已安裝模型）")
-            self._model_combo.setEnabled(False)
+        self._model_combo = QComboBox(minimumWidth=260)
+        self._populate_installed()
 
         combo_row.addWidget(combo_label)
         combo_row.addWidget(self._model_combo, stretch=1)
         active_layout.addLayout(combo_row)
 
         # 模型詳細資訊
-        self._detail_label = QLabel()
-        self._detail_label.setWordWrap(True)
-        self._detail_label.setTextFormat(Qt.TextFormat.RichText)
+        self._detail_label = QLabel(wordWrap=True, textFormat=Qt.TextFormat.RichText)
         self._detail_label.setFont(QFont("Microsoft YaHei", 9))
         active_layout.addWidget(self._detail_label)
 
@@ -162,9 +137,7 @@ class ASRModelTab(QWidget):
         perf_group = QGroupBox("效能與資源用量")
         perf_layout = QVBoxLayout(perf_group)
 
-        self._perf_label = QLabel()
-        self._perf_label.setWordWrap(True)
-        self._perf_label.setTextFormat(Qt.TextFormat.RichText)
+        self._perf_label = QLabel(wordWrap=True, textFormat=Qt.TextFormat.RichText)
         self._perf_label.setFont(QFont("Microsoft YaHei", 9))
         perf_layout.addWidget(self._perf_label)
 
@@ -175,14 +148,10 @@ class ASRModelTab(QWidget):
         download_layout = QVBoxLayout(self._download_group)
 
         # 可滾動的下載列表容器
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setMaximumHeight(220)
-        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll = QScrollArea(widgetResizable=True, maximumHeight=220, frameShape=QScrollArea.Shape.NoFrame)
 
         self._download_list_widget = QWidget()
-        self._download_list_layout = QVBoxLayout(self._download_list_widget)
-        self._download_list_layout.setSpacing(6)
+        self._download_list_layout = QVBoxLayout(self._download_list_widget, spacing=6)
         self._download_list_layout.setContentsMargins(0, 0, 0, 0)
         self._download_list_layout.addStretch()
 
@@ -210,8 +179,7 @@ class ASRModelTab(QWidget):
         self._download_btns.clear()
 
         if not self._downloadable:
-            placeholder = QLabel("<i>所有已知模型均已安裝。</i>")
-            placeholder.setTextFormat(Qt.TextFormat.RichText)
+            placeholder = QLabel("<i>所有已知模型均已安裝。</i>", textFormat=Qt.TextFormat.RichText)
             placeholder.setFont(QFont("Microsoft YaHei", 9))
             self._download_list_layout.insertWidget(0, placeholder)
             return
@@ -235,9 +203,7 @@ class ASRModelTab(QWidget):
             f"語言：{model.languages} | 準確度：{model.accuracy} | 速度：{model.speed}"
             f"</span>"
         )
-        info_label = QLabel(info_html)
-        info_label.setTextFormat(Qt.TextFormat.RichText)
-        info_label.setWordWrap(True)
+        info_label = QLabel(info_html, textFormat=Qt.TextFormat.RichText, wordWrap=True)
         info_label.setFont(QFont("Microsoft YaHei", 9))
 
         # 右側：下載按鈕（若下載進行中則禁用）
@@ -320,25 +286,29 @@ class ASRModelTab(QWidget):
 
     # ─── 內部邏輯 ──────────────────────────────────────
 
-    def _select_current_model(self) -> None:
-        """選中配置中的當前模型，並刷新詳情。"""
-        for i, m in enumerate(self._installed):
-            if m.key == self._current_key:
-                self._model_combo.setCurrentIndex(i)
-                self._refresh_detail(m)
-                return
+    def _populate_installed(self) -> None:
+        combo = self._model_combo
+        previous = combo.blockSignals(True)
+        try:
+            combo.clear()
+            for model in self._installed:
+                combo.addItem(model.name, model.key)
+            if not self._installed:
+                combo.addItem("（未偵測到已安裝模型）")
+            combo.setEnabled(bool(self._installed))
+        finally:
+            combo.blockSignals(previous)
 
-        # 若當前 key 不在已安裝列表，選第一個
-        if self._installed:
-            self._model_combo.setCurrentIndex(0)
-            self._refresh_detail(self._installed[0])
-        else:
-            self._refresh_detail(None)
+    def _select_current_model(self, key: str | None = None) -> None:
+        index = max(0, self._model_combo.findData(self._current_key if key is None else key))
+        self._model_combo.setCurrentIndex(index)
+        self._refresh_detail(self._installed[index] if self._installed else None)
 
     def _on_model_changed(self, index: int) -> None:
         """用戶切換模型時更新詳情。"""
         if 0 <= index < len(self._installed):
             self._refresh_detail(self._installed[index])
+        self.model_changed.emit(self.get_selected_model_key())
 
     def _refresh_detail(self, model: Optional[ModelInfo]) -> None:
         """更新模型詳情和效能資訊。"""
@@ -364,14 +334,16 @@ class ASRModelTab(QWidget):
         self._detail_label.setText(detail_html)
 
         # 效能資訊
+        cpu_row = "" if model.engine_type == "qwen3_asr" else (
+            f"<tr><td><b>CPU 線程：</b></td><td>{model.cpu_threads} 個</td></tr>"
+        )
         perf_html = (
             f"<table cellspacing='6'>"
             f"<tr><td><b>模型大小（磁碟）：</b></td>"
             f"<td>{size_str} MB</td></tr>"
             f"<tr><td><b>預估記憶體用量：</b></td>"
             f"<td>~{model.memory_mb} MB</td></tr>"
-            f"<tr><td><b>CPU 線程：</b></td>"
-            f"<td>{model.cpu_threads} 個</td></tr>"
+            f"{cpu_row}"
             f"<tr><td><b>準確度：</b></td>"
             f"<td>{model.accuracy}</td></tr>"
             f"<tr><td><b>推理速度：</b></td>"

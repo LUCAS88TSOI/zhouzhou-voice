@@ -2,7 +2,7 @@
 # Install: pip install -r requirements.txt
 
 # Core - ASR engine
-sherpa-onnx>=1.12.0
+sherpa-onnx>=1.13.7
 numpy>=2.0.0
 
 # Core - Audio recording
@@ -14,6 +14,7 @@ pynput>=1.8.0
 # Core - GUI
 PySide6>=6.10.0
 Pillow>=12.0.0
+comtypes>=1.4.12,<2; sys_platform == "win32"
 
 # Core - Text processing
 pypinyin>=0.55.0

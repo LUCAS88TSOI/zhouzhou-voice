@@ -35,10 +35,15 @@ logger = get_logger("updater")
 # 版本資料 URL
 VERSION_CHECK_URL = "https://zhouzhou-voice.vercel.app/version.json"
 
+# 自動更新失敗時給用戶手動下載的頁面
+RELEASES_URL = "https://github.com/LUCAS88TSOI/zhouzhou-voice-releases/releases/latest"
+
 # 允許的下載來源主機（防止版本伺服器被篡改後導向惡意 URL）
+# GitHub 會更換檔案主機；發布前用 tools/check_update_url.py 核對真實轉址
 _ALLOWED_DOWNLOAD_HOSTS = frozenset({
     "github.com",
     "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
 })
 
 

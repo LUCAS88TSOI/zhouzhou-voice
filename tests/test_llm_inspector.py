@@ -80,6 +80,22 @@ def test_summary_extra_overrides_builtin_source():
     assert s.sources["temperature"] == "額外參數 (A)"
 
 
+def test_openai_luna_summary_matches_polish_payload():
+    summary = build_summary(
+        LLMConfig(thinking_depth="off", top_p=0.9, extra_params_json='{"max_tokens": 180}'),
+        "openai", "OpenAI", "gpt-6-luna",
+    )
+    assert summary.params == {
+        "model": "gpt-6-luna",
+        "messages": [],
+        "stream": True,
+        "max_completion_tokens": 180,
+        "reasoning_effort": "none",
+    }
+    assert summary.sources["max_completion_tokens"] == "額外參數 (A)"
+    assert not summary.would_strip
+
+
 # ─── render_summary：人話 ───────────────────────────────────
 
 def test_render_shows_provider_model_and_sources():

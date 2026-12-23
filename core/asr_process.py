@@ -11,8 +11,7 @@
 用法：
     asr = ASRProcess(model_dir)
     asr.start()                        # 啟動子進程，等待模型載入
-    asr.send(ASRRequest(...))          # 發送識別請求
-    response = asr.receive(timeout=5)  # 接收識別結果
+    response = asr.send_and_wait(ASRRequest(...))
     asr.stop()                         # 停止子進程
 """
 
@@ -26,9 +25,12 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from multiprocessing import Event, Process, Queue
 from pathlib import Path
-from typing import List, Optional
+from typing import TYPE_CHECKING, List, Optional
 
 from utils.logger import get_logger
+
+if TYPE_CHECKING:
+    from utils.config import QwenASRConfig
 
 logger = get_logger("asr_process")
 
@@ -45,6 +47,8 @@ class ASRRequest:
     seg_duration: float = 5.0
     seg_overlap: float = 1.0
     offset: float = 0.0
+    hotwords: str = ""
+    adaptive_budget: bool = False
 
 
 @dataclass
@@ -57,6 +61,9 @@ class ASRResponse:
     duration: float = 0.0
     is_final: bool = True
     error: str = ""
+    queue_seconds: float = 0.0
+    load_seconds: float = 0.0
+    recognition_seconds: float = 0.0
 
 
 # 載入結果哨兵：子進程無論成敗都必須回一個，start() 據此判定
@@ -90,21 +97,33 @@ class ASRProcess:
         self,
         model_dir: str | Path,
         model_info=None,  # Optional[ModelInfo]，避免頂層 import
+        idle_timeout: float = 0,
+        qwen_config: QwenASRConfig | None = None,
     ) -> None:
         self._model_dir = Path(model_dir)
         self._model_info = model_info
+        self._qwen_config = qwen_config
         self._process: Optional[Process] = None
         self._queue_in: Queue = Queue()
         self._queue_out: Queue = Queue()
         self._ready_event: Event = Event()
         # 序列化 send_and_wait — 避免 live 錄音與文件轉錄 worker 同時
         # 進入共享通道時，_drain_stale() 把對方等待的回應清掉。
-        self._call_lock: threading.Lock = threading.Lock()
+        self._call_lock = threading.RLock()
+        self._idle_timeout = idle_timeout
+        self._idle_timer: threading.Timer | None = None
+        self._idle = False
 
     @property
     def is_running(self) -> bool:
         """子進程是否在運行。"""
-        return self._process is not None and self._process.is_alive()
+        process = self._process
+        return process is not None and process.is_alive()
+
+    @property
+    def is_idle(self) -> bool:
+        """子進程因閒置而卸載，下次請求可重新載入。"""
+        return self._idle
 
     def start(self) -> None:
         """
@@ -113,17 +132,24 @@ class ASRProcess:
         Raises:
             RuntimeError: 模型載入超時或子進程異常退出
         """
+        with self._call_lock:
+            self._start_worker()
+            self._schedule_idle()
+
+    def _start_worker(self) -> None:
         if self.is_running:
             logger.warning("ASR 子進程已在運行")
             return
 
+        if self._process is not None:
+            self._stop_worker()
         logger.info("正在啟動 ASR 子進程，模型: %s", self._model_dir)
         self._ready_event.clear()
         # restart() 情境下，崩潰前的識別回應可能還留在 queue 裡；不先清掉的話
         # 下面讀載入哨兵時會先讀到它，重啟必定被誤判為失敗。
         self._drain_stale()
 
-        self._process = Process(
+        process = Process(
             target=_worker_main,
             args=(
                 self._model_dir,
@@ -131,16 +157,18 @@ class ASRProcess:
                 self._queue_in,
                 self._queue_out,
                 self._ready_event,
+                self._qwen_config,
             ),
             daemon=True,
             name="asr-worker",
         )
-        self._process.start()
-        logger.info("ASR 子進程已啟動 (PID: %d)", self._process.pid)
+        process.start()
+        self._process = process
+        logger.info("ASR 子進程已啟動 (PID: %d)", process.pid)
 
         # 等待模型載入完成
         if not self._ready_event.wait(timeout=self.MODEL_LOAD_TIMEOUT):
-            self.stop()
+            self._stop_worker()
             raise RuntimeError(
                 f"ASR 模型載入超時（{self.MODEL_LOAD_TIMEOUT} 秒）"
             )
@@ -156,8 +184,9 @@ class ASRProcess:
                 if resp is not None and resp.error
                 else "ASR 子進程在模型載入期間異常退出"
             )
-            self.stop()
+            self._stop_worker()
             raise RuntimeError(error_msg)
+        self._idle = False
 
         logger.info("ASR 模型載入完成")
 
@@ -242,7 +271,8 @@ class ASRProcess:
             TimeoutError: 等待超時
             InterruptedError: 呼叫端要求取消
         """
-        deadline = time.monotonic() + timeout
+        queued_at = time.monotonic()
+        deadline = queued_at + timeout
         while True:
             if should_cancel is not None and should_cancel():
                 raise InterruptedError("ASR request cancelled")
@@ -252,7 +282,20 @@ class ASRProcess:
             if self._call_lock.acquire(timeout=min(remaining, 0.1)):
                 break
 
+        queue_seconds = time.monotonic() - queued_at
+        load_seconds = 0.0
         try:
+            if self._idle:
+                load_started = time.monotonic()
+                try:
+                    self._start_worker()
+                except Exception:
+                    self._idle = False
+                    raise
+                load_seconds = time.monotonic() - load_started
+                deadline += load_seconds
+                if should_cancel is not None and should_cancel():
+                    raise InterruptedError("ASR request cancelled")
             self._drain_stale()
             self.send(request)
 
@@ -266,11 +309,14 @@ class ASRProcess:
                 if response is None:
                     continue
                 if response.task_id == request.task_id:
+                    response.queue_seconds = queue_seconds
+                    response.load_seconds = load_seconds
                     return response
                 logger.warning(
                     "丟棄過期 ASR 回應: task_id=%s", response.task_id,
                 )
         finally:
+            self._schedule_idle()
             self._call_lock.release()
 
     def _drain_stale(self) -> None:
@@ -291,38 +337,78 @@ class ASRProcess:
 
         優雅關閉 → 終止 → 強制殺死（三級遞進）。
         """
-        if not self.is_running:
+        with self._call_lock:
+            self._cancel_idle_timer()
+            self._idle = False
+            self._stop_worker()
+
+    def _cancel_idle_timer(self) -> None:
+        if self._idle_timer is not None:
+            self._idle_timer.cancel()
+            self._idle_timer = None
+
+    def _schedule_idle(self) -> None:
+        self._cancel_idle_timer()
+        if self._idle_timeout <= 0 or not self.is_running:
+            return
+
+        def unload() -> None:
+            with self._call_lock:
+                if self._idle_timer is not timer:
+                    return
+                self._idle_timer = None
+                if self.is_running:
+                    self._idle = True
+                    logger.info("ASR 閒置 %.0f 秒，卸載模型", self._idle_timeout)
+                    self._stop_worker()
+
+        timer = threading.Timer(self._idle_timeout, unload)
+        timer.daemon = True
+        self._idle_timer = timer
+        timer.start()
+
+    def _stop_worker(self) -> None:
+        process = self._process
+        if process is None:
             return
 
         logger.info("正在停止 ASR 子進程...")
 
         # 1. 發送哨兵值（優雅關閉）
-        try:
-            self._queue_in.put(None)
-        except Exception:
-            pass
+        if process.is_alive():
+            try:
+                self._queue_in.put(None)
+            except Exception:
+                pass
 
         # 2. 等待優雅退出
-        self._process.join(timeout=5)
+        process.join(timeout=5)
 
         # 3. 終止
-        if self._process.is_alive():
+        if process.is_alive():
             logger.warning("ASR 子進程未回應，正在終止")
-            self._process.terminate()
-            self._process.join(timeout=3)
+            process.terminate()
+            process.join(timeout=3)
 
         # 4. 強制殺死
-        if self._process.is_alive():
+        if process.is_alive():
             logger.error("ASR 子進程仍然存活，強制殺死")
-            self._process.kill()
+            process.kill()
+            process.join()
 
         self._process = None
+        for channel in (self._queue_in, self._queue_out):
+            channel.cancel_join_thread()
+            channel.close()
+        self._queue_in = Queue()
+        self._queue_out = Queue()
         logger.info("ASR 子進程已停止")
 
     def restart(self) -> None:
         """重啟子進程（用於崩潰恢復）。"""
-        self.stop()
-        self.start()
+        with self._call_lock:
+            self.stop()
+            self.start()
 
 
 # ─── 子進程工作函數 ────────────────────────────────────────
@@ -333,6 +419,7 @@ def _worker_main(
     queue_in: Queue,
     queue_out: Queue,
     ready_event: Event,
+    qwen_config: QwenASRConfig | None = None,
 ) -> None:
     """
     ASR 工作循環（在子進程中運行）。
@@ -347,7 +434,7 @@ def _worker_main(
 
     from core.asr_engine import ASREngine
 
-    engine = ASREngine(model_dir, model_info)
+    engine = ASREngine(model_dir, model_info, qwen_config)
 
     try:
         engine.load_model()
@@ -375,9 +462,11 @@ def _worker_main(
         if request is None:
             break
 
+        started = time.monotonic()
         try:
             result = engine.recognize(
-                request.audio_data, request.sample_rate
+                request.audio_data, request.sample_rate, hotwords=request.hotwords,
+                adaptive_budget=request.adaptive_budget,
             )
             response = ASRResponse(
                 task_id=request.task_id,
@@ -395,6 +484,7 @@ def _worker_main(
                 error=str(err),
             )
 
+        response.recognition_seconds = time.monotonic() - started
         queue_out.put(response)
 
     engine.close()

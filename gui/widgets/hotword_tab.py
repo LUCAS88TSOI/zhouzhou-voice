@@ -93,8 +93,7 @@ class HotwordTab(QWidget):
 
         settings_layout.addLayout(form)
 
-        self._stats_label = QLabel("統計：載入中...")
-        self._stats_label.setStyleSheet("color: #888; padding: 2px;")
+        self._stats_label = QLabel("統計：載入中...", styleSheet='color: #888; padding: 2px;')
         settings_layout.addWidget(self._stats_label)
 
         layout.addWidget(settings_group)
@@ -108,117 +107,59 @@ class HotwordTab(QWidget):
 
         layout.addWidget(self._sub_tabs, stretch=1)
 
-    def _build_hotword_list_tab(self) -> QWidget:
-        """建構熱詞列表子分頁。"""
+    @staticmethod
+    def _list_editor(items, fields, add, remove, *, separator="", hint=None) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(4, 4, 4, 4)
-
-        self._hotword_list = QListWidget()
-        layout.addWidget(self._hotword_list, stretch=1)
-
+        if hint is not None:
+            layout.addWidget(hint)
+        layout.addWidget(items, stretch=1)
         row = QHBoxLayout()
-        self._hotword_input = QLineEdit()
-        self._hotword_input.setPlaceholderText("輸入熱詞，例如：API")
-        self._hotword_input.returnPressed.connect(self._on_add_hotword)
-        row.addWidget(self._hotword_input, stretch=1)
-
-        btn_add = QPushButton("新增")
-        btn_add.setFixedWidth(60)
-        btn_add.clicked.connect(self._on_add_hotword)
-        row.addWidget(btn_add)
-
-        btn_remove = QPushButton("刪除選中")
-        btn_remove.setFixedWidth(80)
-        btn_remove.clicked.connect(self._on_remove_hotword)
-        row.addWidget(btn_remove)
-
+        for index, field in enumerate(fields):
+            if index:
+                label = QLabel(separator, alignment=Qt.AlignmentFlag.AlignCenter)
+                label.setFixedWidth(16)
+                row.addWidget(label)
+            row.addWidget(field, stretch=1)
+        fields[-1].returnPressed.connect(add)
+        for title, width, action in (("新增", 60, add), ("刪除選中", 80, remove)):
+            button = QPushButton(title)
+            button.setFixedWidth(width)
+            button.clicked.connect(action)
+            row.addWidget(button)
         layout.addLayout(row)
         return page
+
+    def _build_hotword_list_tab(self) -> QWidget:
+        self._hotword_list = QListWidget()
+        self._hotword_input = QLineEdit(placeholderText="輸入熱詞，例如：API")
+        return self._list_editor(
+            self._hotword_list, [self._hotword_input], self._on_add_hotword, self._on_remove_hotword,
+        )
 
     def _build_rule_tab(self) -> QWidget:
-        """建構替換規則子分頁。"""
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(4, 4, 4, 4)
-
         self._rule_hint_label = QLabel(
             f"預設為純文字比對（(笑)、C++、Node.js 都當字面處理）；"
-            f"需要正則請在匹配詞前加 {REGEX_PREFIX} 前綴，例如 {REGEX_PREFIX}\\d+"
+            f"需要正則請在匹配詞前加 {REGEX_PREFIX} 前綴，例如 {REGEX_PREFIX}\\d+",
+            wordWrap=True, styleSheet="color: #888; padding: 2px;",
         )
-        self._rule_hint_label.setWordWrap(True)
-        self._rule_hint_label.setStyleSheet("color: #888; padding: 2px;")
-        layout.addWidget(self._rule_hint_label)
-
         self._rule_list = QListWidget()
-        layout.addWidget(self._rule_list, stretch=1)
-
-        row = QHBoxLayout()
-        self._rule_pattern_input = QLineEdit()
-        self._rule_pattern_input.setPlaceholderText(
-            f"匹配詞，例如：愛皮愛（正則加 {REGEX_PREFIX} 前綴）"
+        self._rule_pattern_input = QLineEdit(placeholderText=f"匹配詞，例如：愛皮愛（正則加 {REGEX_PREFIX} 前綴）")
+        self._rule_replace_input = QLineEdit(placeholderText="替換為，例如：API")
+        return self._list_editor(
+            self._rule_list, [self._rule_pattern_input, self._rule_replace_input],
+            self._on_add_rule, self._on_remove_rule, separator="=", hint=self._rule_hint_label,
         )
-        row.addWidget(self._rule_pattern_input, stretch=1)
-
-        eq_label = QLabel("=")
-        eq_label.setFixedWidth(16)
-        eq_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        row.addWidget(eq_label)
-
-        self._rule_replace_input = QLineEdit()
-        self._rule_replace_input.setPlaceholderText("替換為，例如：API")
-        self._rule_replace_input.returnPressed.connect(self._on_add_rule)
-        row.addWidget(self._rule_replace_input, stretch=1)
-
-        btn_add = QPushButton("新增")
-        btn_add.setFixedWidth(60)
-        btn_add.clicked.connect(self._on_add_rule)
-        row.addWidget(btn_add)
-
-        btn_remove = QPushButton("刪除選中")
-        btn_remove.setFixedWidth(80)
-        btn_remove.clicked.connect(self._on_remove_rule)
-        row.addWidget(btn_remove)
-
-        layout.addLayout(row)
-        return page
 
     def _build_rectify_tab(self) -> QWidget:
-        """建構糾錯記錄子分頁。"""
-        page = QWidget()
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(4, 4, 4, 4)
-
         self._rectify_list = QListWidget()
-        layout.addWidget(self._rectify_list, stretch=1)
-
-        row = QHBoxLayout()
-        self._rectify_wrong_input = QLineEdit()
-        self._rectify_wrong_input.setPlaceholderText("錯誤詞，例如：語音識別")
-        row.addWidget(self._rectify_wrong_input, stretch=1)
-
-        arrow_label = QLabel("→")
-        arrow_label.setFixedWidth(16)
-        arrow_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        row.addWidget(arrow_label)
-
-        self._rectify_right_input = QLineEdit()
-        self._rectify_right_input.setPlaceholderText("正確詞，例如：語音辨識")
-        self._rectify_right_input.returnPressed.connect(self._on_add_rectify)
-        row.addWidget(self._rectify_right_input, stretch=1)
-
-        btn_add = QPushButton("新增")
-        btn_add.setFixedWidth(60)
-        btn_add.clicked.connect(self._on_add_rectify)
-        row.addWidget(btn_add)
-
-        btn_remove = QPushButton("刪除選中")
-        btn_remove.setFixedWidth(80)
-        btn_remove.clicked.connect(self._on_remove_rectify)
-        row.addWidget(btn_remove)
-
-        layout.addLayout(row)
-        return page
+        self._rectify_wrong_input = QLineEdit(placeholderText="錯誤詞，例如：語音識別")
+        self._rectify_right_input = QLineEdit(placeholderText="正確詞，例如：語音辨識")
+        return self._list_editor(
+            self._rectify_list, [self._rectify_wrong_input, self._rectify_right_input],
+            self._on_add_rectify, self._on_remove_rectify, separator="→",
+        )
 
     # ─── CRUD 操作 ────────────────────────────────────────
 
@@ -315,8 +256,7 @@ class HotwordTab(QWidget):
         self._stats_label.setStyleSheet("")
 
         self._hotword_list.clear()
-        for word in self._manager.get_hotwords():
-            self._hotword_list.addItem(word)
+        self._hotword_list.addItems(self._manager.get_hotwords())
 
         self._rule_list.clear()
         invalid = self._invalid_rule_map()
@@ -330,8 +270,7 @@ class HotwordTab(QWidget):
             self._rule_list.addItem(item)
 
         self._rectify_list.clear()
-        for pair in self._manager.get_rectify_pairs():
-            self._rectify_list.addItem(pair)
+        self._rectify_list.addItems(self._manager.get_rectify_pairs())
 
         self._update_stats()
 

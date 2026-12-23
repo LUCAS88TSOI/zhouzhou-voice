@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from llm.client import ChatRequest
-from llm.thinking import translate_thinking
+from llm.thinking import is_openai_luna, translate_thinking
 from utils.config import PROVIDER_PARAM_SUPPORT, LLMConfig, parse_extra_params
 from utils.logger import get_logger
 
@@ -73,7 +73,7 @@ def build_summary(
         messages=(),
         model=model,
         temperature=llm.temperature,
-        max_tokens=llm.max_tokens,
+        max_tokens=llm.max_tokens, output_token_cap=llm.output_token_cap,
         stream=True,
         top_p=llm.top_p,
         frequency_penalty=llm.frequency_penalty,
@@ -84,41 +84,35 @@ def build_summary(
     )
     payload = req.to_payload()
 
-    # 來源標籤：每 key 記低係內建／B／A
-    paired = {**thinking.params, **extra}
-    sources: dict[str, str] = {}
-    for key in (
-        "model", "messages", "temperature", "max_tokens", "stream",
-        "top_p", "frequency_penalty", "presence_penalty", "do_sample",
-    ):
-        if key in payload:
-            sources[key] = "內建"
-    for key in paired:
-        if key in payload:
-            sources[key] = "思考深度 (B)" if key in thinking.params else "額外參數 (A)"
+    sources = dict.fromkeys(payload, "內建")
+    for key in payload.keys() - ChatRequest._STRUCTURAL_KEYS:
+        if key in extra or (key == "max_completion_tokens" and "max_tokens" in extra):
+            sources[key] = "額外參數 (A)"
+        elif key in thinking.params:
+            sources[key] = "思考深度 (B)"
 
-    # 預判剝除：只評估「內建可選參數」＋「額外參數 A」。B（思考深度翻譯）
-    # 嘅 key 係翻譯層確認該服務商支援先會送，唔預判剝除 —— 否則對 OpenAI 嘅
-    # reasoning_effort 誤標「會被剝走」。
     supported = PROVIDER_PARAM_SUPPORT.get(provider_key)
-    candidate = set(ChatRequest._OPTIONAL_PARAMS) | set(extra)
-    notes: list[str] = []
-    would_strip: set[str] = set()
-    if supported is not None:
-        for key in candidate:
-            if key in payload and key not in supported:
-                would_strip.add(key)
-        if would_strip:
-            notes.append(
-                f"⚠ {provider_name} 唔支援：{', '.join(sorted(would_strip))} —— "
-                "真正發送時呢啲參數會被自動移除（會記錄警告）。"
-            )
+    notes = ["未調整的採樣參數沿用模型預設。"]
+    would_strip = set()
+    if supported is None:
+        notes.append("未驗證此服務商，可用「發送測試」實測，可能收費。")
     else:
-        notes.append(
-            "此服務商未有支援矩陣，未知會唔會剝走參數；「發送測試」可實測確認。"
-        )
-    if thinking.note:
+        if is_openai_luna(provider_key, model):
+            notes.append("此模型沿用內建採樣設定，忽略採樣覆寫。")
+        else:
+            would_strip = (set(ChatRequest._DEFAULTS) - supported) - payload.keys()
+        if would_strip:
+            notes.append(f"已略過服務商唔支援的內建參數：{', '.join(sorted(would_strip))}。")
+        unverified = (extra.keys() & payload.keys()) - supported - ChatRequest._STRUCTURAL_KEYS
+        if unverified:
+            would_strip.update(unverified)
+            notes.append(f"手動參數可能唔支援，仍會送出：{', '.join(sorted(unverified))}。")
+    if thinking.note and not (thinking.params.keys() & extra.keys()):
         notes.append(thinking.note)
+    if llm.output_token_cap:
+        notes.append(f"每次輸出上限 {llm.output_token_cap} tokens，包含長稿及備援。")
+    else:
+        notes.append("長稿可自動提高輸出上限，最高 32,768 tokens。")
     note = "\n".join(notes)
 
     return InspectorSummary(
@@ -150,7 +144,7 @@ def render_summary(summary: InspectorSummary) -> str:
             lines.append(f"[{src}] {key} = {_short(value)}")
     else:
         lines.append("（冇額外參數）")
-    return "\n".join(lines)
+    return _redact("\n".join(lines))
 
 
 def _short(value: Any) -> str:
@@ -183,23 +177,17 @@ class LLMInspectorDialog(QDialog):
         self.resize(760, 560)
 
         layout = QVBoxLayout(self)
-        self._header = QLabel()
-        self._header.setWordWrap(True)
+        self._header = QLabel(textFormat=Qt.TextFormat.PlainText, wordWrap=True)
         layout.addWidget(self._header)
 
-        self._payload_view = QPlainTextEdit()
-        self._payload_view.setReadOnly(True)
+        self._payload_view = QPlainTextEdit(readOnly=True)
         self._payload_view.setFont(QFont("Consolas", 9))
         layout.addWidget(self._payload_view)
 
-        self._result_view = QPlainTextEdit()
-        self._result_view.setReadOnly(True)
-        self._result_view.setMaximumHeight(140)
-        self._result_view.setPlaceholderText("（撳「發送測試」後顯示結果）")
+        self._result_view = QPlainTextEdit(readOnly=True, maximumHeight=140, placeholderText='（撳「發送測試」後顯示結果）')
         layout.addWidget(self._result_view)
 
-        self._send_btn = QPushButton("發送測試")
-        self._send_btn.clicked.connect(self._on_send)
+        self._send_btn = QPushButton("發送測試", toolTip='會發出實際模型請求，可能收費。', clicked=self._on_send)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.addButton(self._send_btn, QDialogButtonBox.ButtonRole.ActionRole)
         buttons.rejected.connect(self.reject)

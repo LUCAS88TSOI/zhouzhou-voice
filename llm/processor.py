@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -47,6 +48,7 @@ class RoleConfig:
         output_mode:     輸出模式 — "typing"（模擬打字）或 "toast"（通知氣泡）
         enable_history:  是否保留多輪對話歷史
         enable_hotwords: 是否在系統提示詞中注入熱詞上下文
+        transcript_only: 回覆只應包含語音逐字稿嘅修正文
     """
 
     name: str = "default"
@@ -54,6 +56,7 @@ class RoleConfig:
     output_mode: str = "typing"
     enable_history: bool = False
     enable_hotwords: bool = False
+    transcript_only: bool = False
 
 
 # ─── 處理結果 ──────────────────────────────────────────────
@@ -138,6 +141,15 @@ _FAILOVER_BUDGET: float = 15.0
 
 _MAX_TOKENS_PER_CHAR: int = 2
 _MAX_TOKENS_CEILING: int = 32768
+_THINKING_TAG = re.compile(r"</?(?:think|analysis|reasoning)\s*>", re.IGNORECASE)
+_CODE_BLOCK = re.compile(
+    r"^[ \t]*(?:`{3,}|~{3,})[^\r\n]*\r?\n(.*?)(?:^[ \t]*(?:`{3,}|~{3,})[ \t]*\r?$|\Z)",
+    re.MULTILINE | re.DOTALL,
+)
+_POLISH_PREAMBLE = re.compile(
+    r"^\s*以下(?:是|係)(?:修正|修改|整理|潤色)後?(?:嘅|的)?(?:逐字稿|文字|版本|結果|內容)?\s*[:：]"
+)
+POLISH_FORMAT_ERROR = "潤色回覆格式異常"
 
 
 def compute_max_tokens(configured: int, text: str) -> int:
@@ -328,17 +340,30 @@ class LLMProcessor:
 
         result.elapsed_time = time.monotonic() - start_time
 
+        if role.transcript_only and result.text and not (result.error or result.was_stopped or result.truncated):
+            original_length = len(text.strip())
+            output_length = len(result.text.strip())
+            has_thinking_tags = _THINKING_TAG.search(result.text) and not _THINKING_TAG.search(text)
+            normalized_source = text.replace("\r\n", "\n")
+            has_added_code = any(block.strip() not in normalized_source for block in _CODE_BLOCK.findall(result.text.replace("\r\n", "\n")))
+            has_preamble = _POLISH_PREAMBLE.match(result.text) and not _POLISH_PREAMBLE.match(text)
+            # 留足全形標點、術語、地址等合理擴寫空間，攔截遠長於原稿嘅解說或答覆。
+            if has_thinking_tags or has_added_code or has_preamble or output_length > max(original_length * 4, original_length + 128):
+                logger.warning("潤色回覆格式異常，回退原文（字數 %d → %d）", original_length, output_length)
+                result.error = POLISH_FORMAT_ERROR
+                result.text = text
+
         # LLM 呼叫完成但回應為空（API 錯誤等）→ 回傳原文並記錄錯誤
-        if not result.text and not result.was_stopped and not result.error:
+        if not result.text.strip() and not (result.was_stopped or result.error or result.truncated):
             result.error = "❌ LLM 回應為空（模型未返回任何內容，請檢查模型名稱是否正確）"
-            result.text = text
 
         # 降級後仍失敗 → fallback 原文，讓上層貼出未潤色文字
-        if result.error and not result.text:
+        incomplete = bool(result.error or result.was_stopped or result.truncated)
+        if incomplete:
             result.text = text
 
         # 記錄對話歷史（_append_history 內部加鎖 + epoch 檢查）
-        if role.enable_history and result.text and not result.error:
+        if role.enable_history and result.text and not incomplete:
             self._append_history(
                 user_content=text,
                 assistant_content=result.text,
@@ -346,12 +371,14 @@ class LLMProcessor:
             )
 
         logger.info(
-            "LLM 處理完成: 角色=%s, 耗時=%.2fs, chunks=%d, 停止=%s, 結果長度=%d",
+            "LLM 處理結束: 服務商=%s, 模型=%s, 角色=%s, 耗時=%.2fs, chunks=%d, 停止=%s, 截斷=%s, 有效正文=%d",
+            result.used_provider, result.used_model,
             role.name,
             result.elapsed_time,
             result.token_count,
             result.was_stopped,
-            len(result.text),
+            result.truncated,
+            0 if incomplete else len(result.text),
         )
 
         return result
@@ -379,6 +406,7 @@ class LLMProcessor:
         with self._state_lock:
             self._config = config
             self._llm_config = getattr(config, "llm", config)
+            self._failed_providers.clear()
             self._init_client()
         logger.info("LLM 處理器配置已更新")
 
@@ -434,6 +462,8 @@ class LLMProcessor:
         kwargs["extra_params"] = parse_extra_params(
             getattr(self._llm_config, "extra_params_json", ""),
         )
+        if cap := getattr(self._llm_config, "output_token_cap", 0):
+            kwargs["output_token_cap"] = cap
         return LLMClient(**kwargs)
 
     @staticmethod
@@ -467,14 +497,14 @@ class LLMProcessor:
         ):
             self._failed_providers.add(failed_provider.key)
 
-        if not getattr(self._llm_config, "allow_provider_failover", False):
+        failed_key = failed_provider.key if failed_provider else None
+        last = LLMResult(text="", error=first_error, used_provider=failed_key or "",
+                         used_model=failed_provider.model if failed_provider else "")
+        if getattr(self._llm_config, "allow_provider_failover", False) is not True:
             logger.warning(
                 "LLM 失敗且未開啟跨服務商降級，不改送其他服務商：%s", first_error,
             )
-            return LLMResult(text="", error=first_error)
-
-        failed_key = failed_provider.key if failed_provider else None
-        last = LLMResult(text="", error=first_error)
+            return last
 
         # 自算截止時間：repolish / 檔案轉錄不傳 should_stop，沒有它降級會
         # 無上限逐一試完所有填了 key 的 provider，最壞 30–120 秒（R7）
@@ -484,7 +514,8 @@ class LLMProcessor:
             if should_stop is not None and should_stop():
                 logger.info("LLM 降級中止：已達潤色截止時間")
                 break
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 logger.info("LLM 降級中止：已達降級總預算")
                 break
             if prov.key == failed_key or prov.key in self._failed_providers:
@@ -494,18 +525,16 @@ class LLMProcessor:
             )
             result = self._stream_chat(
                 client=self._build_client(
-                    prov, timeout=request_timeout, max_tokens=max_tokens,
+                    prov, timeout=min(request_timeout or remaining, remaining), max_tokens=max_tokens,
                 ),
                 messages=messages,
                 on_token=on_token,
                 should_stop=should_stop,
             )
-            # was_stopped（逾時中止）也算 error=="" —— 唔算真正成功，
-            # 否則會被誤判為「降級成功」（code review LOW）。
-            if not result.error and not result.was_stopped:
-                logger.info("LLM 降級成功：%s (%s)", prov.key, prov.name)
-                result.used_provider = prov.key
-                result.used_model = prov.model
+            result.used_provider = prov.key
+            result.used_model = prov.model
+            # 空白、截斷及中止交回上層統一處理，不再轉送其他服務商。
+            if result.was_stopped or result.truncated or not result.error:
                 return result
             if self._matches(result.error, _PERMANENT_FAILURE_MARKERS):
                 self._failed_providers.add(prov.key)
@@ -662,6 +691,8 @@ class LLMProcessor:
         # finish_reason == "length" 代表撞到 max_tokens，回覆是半截的。
         # 中途停止本來就是不完整，不重複標記為截斷。
         result.truncated = result.finish_reason == "length" and not result.was_stopped
+        if result.finish_reason in {"content_filter", "error", "sensitive", "tool_calls", "function_call"}:
+            result.error = f"LLM 未正常完成（{result.finish_reason}）"
 
         if result.truncated:
             logger.warning(

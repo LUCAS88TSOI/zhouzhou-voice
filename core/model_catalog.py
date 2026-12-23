@@ -44,11 +44,29 @@ class ModelInfo:
     decoder_file: str = ""  # Whisper/Zipformer decoder ONNX（空 = 無）
     joiner_file: str = ""   # Zipformer joiner ONNX（空 = 無）
     language: str = ""      # Whisper 語言: "" = 自動偵測, "zh"/"en"/"yue" = 強制指定
-    download_files: tuple = ()  # ((url, filename), ...) 多檔案下載（非 tar.bz2）
+    download_files: tuple = ()  # 每項為 (url, filename)，可附上 SHA-256
     use_itn: bool = True        # SenseVoice 標點預測（微調版不支援）
+    frontend_file: str = ""     # Qwen3-ASR 聲學前端
+    tokenizer_dir: str = ""     # Qwen3-ASR tokenizer 檔案目錄
+    max_segment_seconds: float = float("inf")
+
+    @property
+    def required_files(self) -> tuple[str, ...]:
+        files = (self.model_file, self.tokens_file, self.decoder_file, self.joiner_file, self.frontend_file)
+        tokenizer_files = (
+            tuple(f"{self.tokenizer_dir}/{name}" for name in ("merges.txt", "vocab.json", "tokenizer_config.json"))
+            if self.tokenizer_dir else ()
+        )
+        return (*filter(None, files), *tokenizer_files)
+
+    def is_installed(self, directory: Path) -> bool:
+        return all((directory / filename).is_file() for filename in self.required_files)
 
 
 # ─── 已知模型目錄 ─────────────────────────────────────────
+
+_QWEN_ASR_ONNX = "https://modelscope.cn/models/zengshuishui/Qwen3-ASR-onnx/resolve/master/model_1.7B"
+_QWEN_ASR_ORIGINAL = "https://huggingface.co/Qwen/Qwen3-ASR-1.7B/resolve/7278e1e70fe206f11671096ffdd38061171dd6e5"
 
 KNOWN_MODELS: List[ModelInfo] = [
     # ── 英語專用（預設）─────────────────────────────────
@@ -124,6 +142,34 @@ KNOWN_MODELS: List[ModelInfo] = [
         language="yue",
         use_itn=False,
     ),
+    ModelInfo(
+        key="qwen3-asr-1.7b-int8",
+        name="Qwen3-ASR-1.7B (int8)",
+        engine_type="qwen3_asr",
+        description="Qwen3 語音識別模型，支援自動辨識廣東話及多語轉錄。由 sherpa-onnx 文件引用嘅 ONNX 轉換版。",
+        languages="廣東話、普通話、英文及其他語言",
+        size_mb=2293,
+        memory_mb=4500,
+        cpu_threads=4,
+        accuracy="高",
+        speed="慢",
+        license="Apache-2.0",
+        download_url="",
+        model_dir="qwen3-asr-1.7b",
+        model_file="encoder.int8.onnx",
+        tokens_file="",
+        decoder_file="decoder.int8.onnx",
+        frontend_file="conv_frontend.onnx",
+        tokenizer_dir="tokenizer",
+        max_segment_seconds=30.0,
+        download_files=(
+            (f"{_QWEN_ASR_ONNX}/conv_frontend.onnx", "conv_frontend.onnx", "fa894a4ba53da6a4238f2a6ca0b09362e505d39cecbd646051b033e2e8d7e2fb"),
+            (f"{_QWEN_ASR_ONNX}/encoder.int8.onnx", "encoder.int8.onnx", "436fbd910a0c8914851e5ac1354e807be9f283d08a5da728adaa609731c41469"),
+            (f"{_QWEN_ASR_ONNX}/decoder.int8.onnx", "decoder.int8.onnx", "c43c853fa6e97d08365cb8a5502b360b595cd43c00dc60e4d8ca7cc18cad460b"),
+            *((f"{_QWEN_ASR_ORIGINAL}/{file}", f"tokenizer/{file}")
+              for file in ("merges.txt", "vocab.json", "tokenizer_config.json")),
+        ),
+    ),
 ]
 
 # 依 key 建立查找表
@@ -143,8 +189,7 @@ def get_installed_models(models_dir: Path) -> List[ModelInfo]:
     """
     installed: List[ModelInfo] = []
     for model in KNOWN_MODELS:
-        onnx_path = models_dir / model.model_dir / model.model_file
-        if onnx_path.exists():
+        if model.is_installed(models_dir / model.model_dir):
             installed.append(model)
     return installed
 
@@ -157,8 +202,7 @@ def get_downloadable_models(models_dir: Path) -> List[ModelInfo]:
     for model in KNOWN_MODELS:
         if not model.download_url and not model.download_files:
             continue
-        onnx_path = models_dir / model.model_dir / model.model_file
-        if not onnx_path.exists():
+        if not model.is_installed(models_dir / model.model_dir):
             downloadable.append(model)
     return downloadable
 
@@ -167,7 +211,7 @@ def get_actual_size_mb(models_dir: Path, model: ModelInfo) -> Optional[float]:
     """
     返回 ONNX 文件的實際大小（MB），不存在則返回 ``None``。
     """
-    onnx_path = models_dir / model.model_dir / model.model_file
-    if not onnx_path.exists():
+    directory = models_dir / model.model_dir
+    if not model.is_installed(directory):
         return None
-    return onnx_path.stat().st_size / (1024 * 1024)
+    return sum((directory / file).stat().st_size for file in model.required_files) / (1024 * 1024)

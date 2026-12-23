@@ -29,6 +29,9 @@ import json
 import os
 import sys
 import threading
+
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from llm.client import LLMClient
@@ -387,3 +390,30 @@ def test_run_line_omits_thinking_when_absent():
     app._config = None
     line = app._format_llm_run_line(LLMResult(elapsed_time=1.0, used_model="m"))
     assert "思考" not in line
+
+
+@pytest.mark.parametrize(("role_id", "response", "invalid"), [
+    ("default", "結果格式修正後。", False),
+    ("default", "先分析逐字稿同用戶嘅問題。" * 48, True),
+    ("default", "<think>先檢查輸入。</think>結果格式修正後。", True),
+    ("default", "```python\nprint(42)\n```", True),
+    ("default", "~~~python\nprint(42)", True),
+    ("default", "以下係潤色後嘅逐字稿：\n結果格式修正後。", True),
+    ("default", "我想問下依家輸出格式係咪有問題，請保留 `JSON.parse`。", False),
+    ("書面模式", "先分析逐字稿同用戶嘅問題。" * 48, True),
+    ("大助理", "```python\nprint(42)\n```", False),
+    ("大助理", "以下係回答。" * 70, False),
+])
+def test_dictation_format_guard_preserves_transcript(monkeypatch, role_id, response, invalid):
+    from llm.processor import POLISH_FORMAT_ERROR, LLMProcessor, LLMResult
+    from llm.roles import resolve_role
+
+    processor = LLMProcessor(AppConfig())
+    monkeypatch.setattr(processor, "_client", object())
+    monkeypatch.setattr(processor, "_stream_chat", lambda **_: LLMResult(text=response))
+    role = resolve_role(role_id, builtin_overrides={"default": "將逐字稿修正後輸出"})
+    original = "我想問一下依家輸出格式係咪有問題"
+    result = processor.process(original, role)
+
+    assert result.text == (original if invalid else response)
+    assert result.error == (POLISH_FORMAT_ERROR if invalid else "")

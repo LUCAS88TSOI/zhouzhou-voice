@@ -1,7 +1,7 @@
 # 州州語音 系統架構設計
 
-**版本**: 3.6.2
-**最後更新**: 2026-04-14
+**版本**: 見根目錄 `VERSION`
+**最後更新**: 2026-12-23（自動更新部分；其餘內容以 v3.6.2 為準）
 
 ---
 
@@ -153,7 +153,7 @@ zhouzhou-voice/
 | **快捷鍵** | `utils/hotkey.py` | pynput 封裝，長按偵測，短按穿透 |
 | **配置管理** | `utils/config.py` | frozen dataclass + JSON + 深度合併 |
 | **路徑管理** | `utils/paths.py` | APP_ROOT / MODELS_DIR / LOG_DIR / APP_VERSION（讀 VERSION 文件） |
-| **自動更新** | `utils/updater.py` | 啟動時檢測新版本，下載並執行更新腳本 |
+| **自動更新** | `utils/updater.py`、`utils/update_installer.py` | 啟動時檢測新版本；下載後先解壓核對，再由腳本備份、複製，失敗便還原 |
 | **開機自啟** | `utils/startup.py` | Windows 登錄檔管理開機自啟 |
 
 ---

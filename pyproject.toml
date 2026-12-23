@@ -1,6 +1,6 @@
 [project]
 name = "zhouzhou-voice"
-version = "3.9.10"
+version = "3.9.11"
 description = "Windows 離線語音輸入工具（sherpa-onnx ASR + 可選 LLM 潤色）"
 readme = "README.md"
 requires-python = ">=3.12"

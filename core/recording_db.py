@@ -144,13 +144,14 @@ class RecordingDatabase:
         logger.debug("已儲存錄音記錄: id=%d, duration=%.2fs", record_id, duration)
         return record_id
 
-    def get_by_id(self, record_id: int) -> Optional[RecordingRecord]:
-        """根據 ID 取得記錄"""
+    def get_by_id(self, record_id: int, *, include_audio: bool = True) -> RecordingRecord | RecordingMeta | None:
+        """重新處理只讀文字，播放時才載入 WAV。"""
+        columns = "*" if include_audio else _META_COLUMNS
         with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM recordings WHERE id = ?", (record_id,)
-            ).fetchone()
-        return self._row_to_record(row) if row else None
+            row = self._conn.execute(f"SELECT {columns} FROM recordings WHERE id = ?", (record_id,)).fetchone()
+        if row is None:
+            return None
+        return self._row_to_record(row) if include_audio else self._row_to_meta(row)
 
     def get_recent(self, limit: int = 50) -> List[RecordingRecord]:
         """取得最近的記錄（含 audio_data，只在真的需要音訊時用）"""
@@ -200,60 +201,26 @@ class RecordingDatabase:
         role_id: Optional[str] = None,
     ) -> bool:
         """更新記錄"""
-        updates = []
-        params = []
-        if asr_text is not None:
-            updates.append("asr_text = ?")
-            params.append(asr_text)
-        if llm_text is not None:
-            updates.append("llm_text = ?")
-            params.append(llm_text)
-        if role_id is not None:
-            updates.append("role_id = ?")
-            params.append(role_id)
-
-        if not updates:
+        values = {"asr_text": asr_text, "llm_text": llm_text, "role_id": role_id}
+        changes = {k: v for k, v in values.items() if v is not None}
+        if not changes:
             return False
+        fields = ", ".join(f"{key} = ?" for key in changes)
+        with self._lock, self._conn:
+            cursor = self._conn.execute(f"UPDATE recordings SET {fields} WHERE id = ?", (*changes.values(), record_id))
+            return cursor.rowcount > 0
 
-        params.append(record_id)
-        with self._lock:
-            cursor = self._conn.execute(
-                f"UPDATE recordings SET {', '.join(updates)} WHERE id = ?",
-                params,
-            )
-            self._conn.commit()
-            changed = cursor.rowcount > 0
-        return changed
+    def _delete_rows(self, predicate: str, *args) -> int:
+        with self._lock, self._conn:
+            cursor = self._conn.execute("DELETE FROM recordings WHERE " + predicate, args)
+            self._count_cache = None
+            return cursor.rowcount
 
     def delete(self, record_id: int) -> bool:
-        """刪除記錄"""
-        with self._lock:
-            cursor = self._conn.execute(
-                "DELETE FROM recordings WHERE id = ?", (record_id,)
-            )
-            self._conn.commit()
-            deleted = cursor.rowcount > 0
-            if deleted:
-                self._count_cache = None
-        if deleted:
-            logger.debug("已刪除錄音記錄: id=%d", record_id)
-        return deleted
+        return self._delete_rows("id = ?", record_id) > 0
 
     def cleanup_old(self, days: int) -> int:
-        """清理超過指定天數的記錄，返回刪除數量"""
-        with self._lock:
-            cursor = self._conn.execute(
-                """DELETE FROM recordings
-                   WHERE date(timestamp) < date('now', ?)""",
-                (f"-{days} days",),
-            )
-            self._conn.commit()
-            deleted = cursor.rowcount
-            if deleted:
-                self._count_cache = None
-        if deleted > 0:
-            logger.info("已清理 %d 筆過期錄音記錄", deleted)
-        return deleted
+        return self._delete_rows("date(timestamp) < date('now', ?)", f"-{days} days")
 
     def count(self, keyword: str = "") -> int:
         """取得記錄數。無關鍵字的總數會快取（每次語音輸入都要用）。"""
@@ -308,31 +275,20 @@ class RecordingDatabase:
             return struct.pack(f"{n_samples}f", *float_samples)
 
     @staticmethod
-    def _row_to_meta(row: sqlite3.Row) -> RecordingMeta:
-        """轉換資料庫行為 Meta 物件（不含音訊）"""
-        return RecordingMeta(
-            id=row["id"],
-            timestamp=datetime.fromisoformat(row["timestamp"]),
-            duration=row["duration"],
-            asr_text=row["asr_text"] or "",
-            llm_text=row["llm_text"] or "",
-            role_id=row["role_id"] or "",
-            model_key=row["model_key"] or "",
+    def _metadata(row: sqlite3.Row) -> dict:
+        return dict(
+            id=row["id"], timestamp=datetime.fromisoformat(row["timestamp"]), duration=row["duration"],
+            asr_text=row["asr_text"] or "", llm_text=row["llm_text"] or "",
+            role_id=row["role_id"] or "", model_key=row["model_key"] or "",
         )
 
-    @staticmethod
-    def _row_to_record(row: sqlite3.Row) -> RecordingRecord:
-        """轉換資料庫行為 Record 物件"""
-        return RecordingRecord(
-            id=row["id"],
-            timestamp=datetime.fromisoformat(row["timestamp"]),
-            duration=row["duration"],
-            audio_data=row["audio_data"],
-            asr_text=row["asr_text"] or "",
-            llm_text=row["llm_text"] or "",
-            role_id=row["role_id"] or "",
-            model_key=row["model_key"] or "",
-        )
+    @classmethod
+    def _row_to_meta(cls, row: sqlite3.Row) -> RecordingMeta:
+        return RecordingMeta(**cls._metadata(row))
+
+    @classmethod
+    def _row_to_record(cls, row: sqlite3.Row) -> RecordingRecord:
+        return RecordingRecord(**cls._metadata(row), audio_data=row["audio_data"])
 
     def close(self) -> None:
         """關閉資料庫連接"""

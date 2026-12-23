@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gui.widgets.unsaved import ask_unsaved
 from utils.logger import get_logger
 
 logger = get_logger("role_tab")
@@ -95,26 +96,16 @@ class RoleTab(QWidget):
         top_row = QHBoxLayout()
 
         top_row.addWidget(QLabel("角色："))
-        self._role_combo = QComboBox()
-        self._role_combo.setMinimumWidth(180)
+        self._role_combo = QComboBox(minimumWidth=180)
         self._role_combo.currentIndexChanged.connect(self._on_role_selected)
         top_row.addWidget(self._role_combo, stretch=1)
 
-        self._btn_new = QPushButton("新增")
-        self._btn_new.setFixedWidth(60)
-        self._btn_new.clicked.connect(self._on_new)
-        top_row.addWidget(self._btn_new)
-
-        self._btn_copy = QPushButton("複製")
-        self._btn_copy.setFixedWidth(60)
-        self._btn_copy.clicked.connect(self._on_copy)
-        top_row.addWidget(self._btn_copy)
-
-        self._btn_delete = QPushButton("刪除")
-        self._btn_delete.setFixedWidth(60)
-        self._btn_delete.clicked.connect(self._on_delete)
-        top_row.addWidget(self._btn_delete)
-
+        self._btn_new = QPushButton("新增", clicked=self._on_new)
+        self._btn_copy = QPushButton("複製", clicked=self._on_copy)
+        self._btn_delete = QPushButton("刪除", clicked=self._on_delete)
+        for button in (self._btn_new, self._btn_copy, self._btn_delete):
+            button.setFixedWidth(60)
+            top_row.addWidget(button)
         layout.addLayout(top_row)
 
         # ── 中間：角色詳情編輯 ─────────────────
@@ -123,8 +114,7 @@ class RoleTab(QWidget):
 
         # 名稱
         name_row = QFormLayout()
-        self._name_input = QLineEdit()
-        self._name_input.setPlaceholderText("角色顯示名稱")
+        self._name_input = QLineEdit(placeholderText='角色顯示名稱')
         name_row.addRow("名稱：", self._name_input)
         detail_layout.addLayout(name_row)
 
@@ -132,9 +122,7 @@ class RoleTab(QWidget):
         prompt_label = QLabel("系統提示詞：")
         detail_layout.addWidget(prompt_label)
 
-        self._prompt_edit = QPlainTextEdit()
-        self._prompt_edit.setPlaceholderText("輸入 LLM 系統提示詞...")
-        self._prompt_edit.setMinimumHeight(150)
+        self._prompt_edit = QPlainTextEdit(placeholderText='輸入 LLM 系統提示詞...', minimumHeight=150)
         detail_layout.addWidget(self._prompt_edit)
 
         # 選項
@@ -167,8 +155,7 @@ class RoleTab(QWidget):
         # ── 重新潤色角色選擇 ────────────────────────
         repolish_row = QHBoxLayout()
         repolish_row.addWidget(QLabel("重新潤色角色："))
-        self._repolish_role_combo = QComboBox()
-        self._repolish_role_combo.setMinimumWidth(180)
+        self._repolish_role_combo = QComboBox(minimumWidth=180)
         repolish_row.addWidget(self._repolish_role_combo, stretch=1)
         repolish_row.addStretch()
         layout.addLayout(repolish_row)
@@ -252,30 +239,11 @@ class RoleTab(QWidget):
 
     def _ask_unsaved_role(self) -> str:
         """問用戶未儲存的角色編輯要怎麼處理，回傳 save / discard / cancel。"""
-        box = QMessageBox(self)
-        box.setWindowTitle("尚未儲存")
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setText(f"角色「{self._loaded_role_id}」有未儲存的修改。")
-        box.setInformativeText("切換角色會丟失這些修改。")
-        save_btn = box.addButton("儲存修改", QMessageBox.ButtonRole.AcceptRole)
-        discard_btn = box.addButton("放棄修改", QMessageBox.ButtonRole.DestructiveRole)
-        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
-        box.setDefaultButton(save_btn)
-        box.exec()
-
-        clicked = box.clickedButton()
-        if clicked is save_btn:
-            return "save"
-        if clicked is discard_btn:
-            return "discard"
-        return "cancel"
+        return ask_unsaved(self, f"角色「{self._loaded_role_id}」有未儲存的修改。", "切換角色會丟失這些修改。", "儲存修改")
 
     def _index_of(self, role_id: str) -> int:
         """在下拉選單中找出角色的位置；找不到回 -1。"""
-        for i in range(self._role_combo.count()):
-            if self._role_combo.itemData(i) == role_id:
-                return i
-        return -1
+        return self._role_combo.findData(role_id)
 
     def _restore_combo_to_loaded(self) -> None:
         """把下拉選單彈回目前編輯中的角色（用戶按了「取消」）。
@@ -329,23 +297,18 @@ class RoleTab(QWidget):
 
         self._load_role_into_editor(role_id)
 
+    def _find_role(self, role_id: str):
+        from llm.roles import get_all_roles
+
+        roles = get_all_roles(self._custom_roles, self._builtin_overrides)
+        return next((cfg for rid, cfg, _ in roles if rid == role_id), None)
+
     def _load_role_into_editor(self, role_id: str) -> None:
         """把指定角色填進編輯區並重設髒標記。"""
-        from llm.roles import BUILTIN_ROLES, get_all_roles
+        from llm.roles import BUILTIN_ROLES
 
         is_builtin = role_id in BUILTIN_ROLES
-
-        # 找出角色配置（含 overrides）
-        all_roles = get_all_roles(
-            self._custom_roles,
-            self._builtin_overrides,
-        )
-        role_cfg = None
-        for rid, cfg, _ in all_roles:
-            if rid == role_id:
-                role_cfg = cfg
-                break
-
+        role_cfg = self._find_role(role_id)
         if role_cfg is None:
             return
 
@@ -355,27 +318,14 @@ class RoleTab(QWidget):
         self._history_check.setChecked(role_cfg.enable_history)
         self._hotword_check.setChecked(role_cfg.enable_hotwords)
 
-        # 控制可編輯性
-        if is_builtin:
-            # 內建角色：提示詞可編輯，名稱和選項唯讀
-            self._name_input.setReadOnly(True)
-            self._prompt_edit.setReadOnly(False)  # 提示詞可以改！
-            self._history_check.setEnabled(False)
-            self._hotword_check.setEnabled(False)
-            self._btn_delete.setEnabled(False)
-            self._btn_save.setEnabled(True)
-            self._btn_restore.setVisible(True)
-            self._builtin_hint_label.setVisible(True)
-        else:
-            # 自訂角色：全部可編輯
-            self._name_input.setReadOnly(False)
-            self._prompt_edit.setReadOnly(False)
-            self._history_check.setEnabled(True)
-            self._hotword_check.setEnabled(True)
-            self._btn_delete.setEnabled(True)
-            self._btn_save.setEnabled(True)
-            self._btn_restore.setVisible(False)
-            self._builtin_hint_label.setVisible(False)
+        # 內建角色只可改提示詞。
+        self._name_input.setReadOnly(is_builtin)
+        self._prompt_edit.setReadOnly(False)
+        for control in (self._history_check, self._hotword_check, self._btn_delete):
+            control.setEnabled(not is_builtin)
+        self._btn_save.setEnabled(True)
+        self._btn_restore.setVisible(is_builtin)
+        self._builtin_hint_label.setVisible(is_builtin)
 
         self._active_role_id = role_id
         self._loaded_role_id = role_id
@@ -385,55 +335,24 @@ class RoleTab(QWidget):
 
     # ─── 操作按鈕 ────────────────────────────────────────
 
-    def _on_new(self) -> None:
-        """新增一個空白自訂角色。"""
+    def _create_role(self, name: str, prompt: str = "", history: bool = False, hotwords: bool = True) -> None:
         new_id = f"custom_{uuid.uuid4().hex[:8]}"
-        new_role: Dict[str, Any] = {
-            "id": new_id,
-            "name": "新角色",
-            "system_prompt": "",
-            "enable_history": False,
-            "enable_hotwords": True,
-        }
-        self._custom_roles.append(new_role)
+        self._custom_roles.append({
+            "id": new_id, "name": name, "system_prompt": prompt,
+            "enable_history": history, "enable_hotwords": hotwords,
+        })
         self._refresh_role_list()
         self._select_role_by_id(new_id)
         logger.info("新增自訂角色: %s", new_id)
 
+    def _on_new(self) -> None:
+        self._create_role("新角色")
+
     def _on_copy(self) -> None:
-        """複製當前選中的角色為新的自訂角色。"""
-        from llm.roles import get_all_roles
-
         current_id = self._role_combo.currentData()
-        if current_id is None:
-            return
-
-        # 找到當前角色配置（含 overrides）
-        all_roles = get_all_roles(
-            self._custom_roles,
-            self._builtin_overrides,
-        )
-        source_cfg = None
-        for rid, cfg, _ in all_roles:
-            if rid == current_id:
-                source_cfg = cfg
-                break
-
-        if source_cfg is None:
-            return
-
-        new_id = f"custom_{uuid.uuid4().hex[:8]}"
-        new_role: Dict[str, Any] = {
-            "id": new_id,
-            "name": f"{source_cfg.name}（副本）",
-            "system_prompt": source_cfg.system_prompt,
-            "enable_history": source_cfg.enable_history,
-            "enable_hotwords": source_cfg.enable_hotwords,
-        }
-        self._custom_roles.append(new_role)
-        self._refresh_role_list()
-        self._select_role_by_id(new_id)
-        logger.info("複製角色 %s → %s", current_id, new_id)
+        source = self._find_role(current_id) if current_id is not None else None
+        if source is not None:
+            self._create_role(f"{source.name}（副本）", source.system_prompt, source.enable_history, source.enable_hotwords)
 
     def _on_delete(self) -> None:
         """刪除當前選中的自訂角色。"""

@@ -379,176 +379,53 @@ class HotwordManager:
 
     # ─── 新增操作 ──────────────────────────────────────────
 
-    def add_hotword(self, word: str) -> None:
-        """
-        新增一個熱詞到 hot.txt。
-
-        追加到文件末尾並重新載入音素索引。
-
-        Args:
-            word: 要新增的熱詞
-        """
-        cleaned = word.strip()
-        if not cleaned:
-            logger.warning("嘗試新增空熱詞，已忽略")
+    def _append(self, path: Path, reload_file: Callable[[], None], *parts: str, separator: str = "") -> None:
+        values = [part.strip() for part in parts]
+        if not all(values):
+            logger.warning("已忽略空白項目: %s", path.name)
             return
-
-        _ensure_file(self._hotword_path)
-
+        _ensure_file(path)
         try:
-            with self._hotword_path.open("a", encoding="utf-8") as f:
-                f.write(f"\n{cleaned}")
-            logger.info("新增熱詞: %s", cleaned)
-            self._load_hotwords()
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write("\n" + separator.join(values))
+            reload_file()
             self._update_timestamps()
         except OSError as err:
-            logger.error("新增熱詞失敗: %s — %s", cleaned, err)
+            logger.error("新增到 %s 失敗: %s", path.name, err)
+
+    def _remove(self, path: Path, reload_file: Callable[[], None], line: str) -> bool:
+        if not _remove_line(path, line.strip()):
+            return False
+        reload_file()
+        self._update_timestamps()
+        return True
+
+    def add_hotword(self, word: str) -> None:
+        self._append(self._hotword_path, self._load_hotwords, word)
+
+    def add_rule(self, pattern: str, replacement: str) -> None:
+        self._append(self._rule_path, self._load_rules, pattern, replacement, separator=" = ")
 
     def add_rectify(self, wrong: str, right: str) -> None:
-        """
-        新增一條糾錯記錄到 hot-rectify.txt。
-
-        格式：wrong → right
-
-        Args:
-            wrong: 錯誤文字
-            right: 正確文字
-        """
-        wrong_clean = wrong.strip()
-        right_clean = right.strip()
-
-        if not wrong_clean or not right_clean:
-            logger.warning("嘗試新增空糾錯記錄，已忽略")
-            return
-
-        _ensure_file(self._rectify_path)
-
-        try:
-            with self._rectify_path.open("a", encoding="utf-8") as f:
-                f.write(f"\n{wrong_clean} → {right_clean}")
-            logger.info("新增糾錯: '%s' → '%s'", wrong_clean, right_clean)
-            self._load_rectify()
-            self._update_timestamps()
-        except OSError as err:
-            logger.error(
-                "新增糾錯失敗: '%s' → '%s' — %s",
-                wrong_clean, right_clean, err,
-            )
-
-    # ─── 列表讀取 ──────────────────────────────────────────
+        self._append(self._rectify_path, self._load_rectify, wrong, right, separator=" → ")
 
     def get_hotwords(self) -> list[str]:
-        """
-        讀取 hot.txt 並返回熱詞列表。
-
-        Returns:
-            熱詞列表（每行一個，忽略空行和 # 註解）
-        """
         return _read_hotword_list(self._hotword_path)
 
     def get_rules(self) -> list[str]:
-        """
-        讀取 hot-rule.txt 並返回規則行列表。
-
-        Returns:
-            規則行列表（保留原始格式，忽略空行和 # 註解）
-        """
         return _read_lines(self._rule_path)
 
     def get_rectify_pairs(self) -> list[str]:
-        """
-        讀取 hot-rectify.txt 並返回糾錯行列表。
-
-        Returns:
-            糾錯行列表（保留原始格式，忽略空行和 # 註解）
-        """
         return _read_lines(self._rectify_path)
 
-    # ─── 刪除操作 ──────────────────────────────────────────
-
     def remove_hotword(self, word: str) -> bool:
-        """
-        從 hot.txt 移除一個熱詞。
-
-        Args:
-            word: 要移除的熱詞
-
-        Returns:
-            是否成功移除
-        """
-        removed = _remove_line(self._hotword_path, word.strip())
-        if removed:
-            logger.info("移除熱詞: %s", word.strip())
-            self._load_hotwords()
-            self._update_timestamps()
-        return removed
+        return self._remove(self._hotword_path, self._load_hotwords, word)
 
     def remove_rule(self, line: str) -> bool:
-        """
-        從 hot-rule.txt 移除一條規則。
-
-        Args:
-            line: 要移除的規則行（完整原文）
-
-        Returns:
-            是否成功移除
-        """
-        removed = _remove_line(self._rule_path, line.strip())
-        if removed:
-            logger.info("移除規則: %s", line.strip())
-            self._load_rules()
-            self._update_timestamps()
-        return removed
+        return self._remove(self._rule_path, self._load_rules, line)
 
     def remove_rectify(self, line: str) -> bool:
-        """
-        從 hot-rectify.txt 移除一條糾錯記錄。
-
-        Args:
-            line: 要移除的糾錯行（完整原文）
-
-        Returns:
-            是否成功移除
-        """
-        removed = _remove_line(self._rectify_path, line.strip())
-        if removed:
-            logger.info("移除糾錯: %s", line.strip())
-            self._load_rectify()
-            self._update_timestamps()
-        return removed
-
-    # ─── 新增規則 ──────────────────────────────────────────
-
-    def add_rule(self, pattern: str, replacement: str) -> None:
-        """
-        新增一條替換規則到 hot-rule.txt。
-
-        格式：pattern = replacement
-
-        Args:
-            pattern:     匹配模式
-            replacement: 替換文字
-        """
-        pattern_clean = pattern.strip()
-        replacement_clean = replacement.strip()
-
-        if not pattern_clean or not replacement_clean:
-            logger.warning("嘗試新增空規則，已忽略")
-            return
-
-        _ensure_file(self._rule_path)
-
-        try:
-            with self._rule_path.open("a", encoding="utf-8") as f:
-                f.write(f"\n{pattern_clean} = {replacement_clean}")
-            logger.info("新增規則: %s = %s", pattern_clean, replacement_clean)
-            self._load_rules()
-            self._update_timestamps()
-        except OSError as err:
-            logger.error(
-                "新增規則失敗: %s = %s — %s",
-                pattern_clean, replacement_clean, err,
-            )
+        return self._remove(self._rectify_path, self._load_rectify, line)
 
     # ─── 文件監控 ──────────────────────────────────────────
 

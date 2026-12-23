@@ -109,6 +109,10 @@ class ASRServer:
     def port(self) -> int:
         return self._httpd.server_address[1]
 
+    def set_model_name(self, model_name: str) -> None:
+        """模型切換完成後更新本機接口嘅模型清單。"""
+        self._model_name = model_name
+
     def start(self) -> None:
         self._thread = threading.Thread(
             target=self._httpd.serve_forever, name="asr-server", daemon=True,

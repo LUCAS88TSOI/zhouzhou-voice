@@ -27,11 +27,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 import tarfile
+import tempfile
 import urllib.request
 from pathlib import Path
-from typing import Callable, Sequence, Tuple
+from typing import Callable, Sequence
 
 from utils.logger import get_logger
 
@@ -109,7 +111,7 @@ def download_and_extract(
 
 
 def download_multi_files(
-    files: Sequence[Tuple[str, str]],
+    files: Sequence[tuple[str, str] | tuple[str, str, str]],
     models_dir: Path,
     target_dir_name: str,
     on_progress: Callable[[int], None],
@@ -129,31 +131,41 @@ def download_multi_files(
         on_done: 完成回調，參數為 (success, error_message)
     """
     target = models_dir / target_dir_name
-    target.mkdir(parents=True, exist_ok=True)
+    models_dir.mkdir(parents=True, exist_ok=True)
 
     n = len(files)
 
     try:
-        for i, (url, filename) in enumerate(files):
-            dest = target / filename
-            logger.info("下載檔案 [%d/%d]: %s", i + 1, n, filename)
+        with tempfile.TemporaryDirectory(dir=models_dir) as temp:
+            staging = Path(temp) / "model"
+            staging.mkdir()
+            for i, (url, filename, *checksum) in enumerate(files):
+                dest = staging / filename
+                if not dest.resolve().is_relative_to(staging.resolve()):
+                    raise ValueError(f"無效模型檔案路徑：{filename}")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                logger.info("下載檔案 [%d/%d]: %s", i + 1, n, filename)
 
-            # 進度：每個檔案平均分配（避免 HEAD 請求不一致問題）
-            def _report(
-                count: int,
-                block_size: int,
-                total_size: int,
-                _idx: int = i,
-            ) -> None:
-                file_pct = (
-                    min(count * block_size * 100 / total_size, 100)
-                    if total_size > 0 else 0
-                )
-                overall = min(int((_idx * 100 + file_pct) / n), 99)
-                on_progress(overall)
+                def _report(count: int, block_size: int, total_size: int, _idx: int = i) -> None:
+                    file_pct = min(count * block_size * 100 / total_size, 100) if total_size > 0 else 0
+                    on_progress(min(int((_idx * 100 + file_pct) / n), 99))
 
-            urllib.request.urlretrieve(url, dest, reporthook=_report)
-            logger.info("完成: %s", filename)
+                urllib.request.urlretrieve(url, dest, reporthook=_report)
+                if checksum:
+                    digest = hashlib.sha256()
+                    with dest.open("rb") as handle:
+                        for chunk in iter(lambda: handle.read(1 << 20), b""):
+                            digest.update(chunk)
+                    if digest.hexdigest() != checksum[0]:
+                        raise ValueError(f"模型檔案 SHA-256 不符：{filename}")
+
+            if not target.exists():
+                staging.rename(target)
+            else:
+                for _, filename, *_ in files:
+                    dest = target / filename
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    (staging / filename).replace(dest)
 
         on_progress(100)
         on_done(True, "")
@@ -161,10 +173,4 @@ def download_multi_files(
 
     except Exception as exc:
         logger.error("多檔案下載失敗: %s", exc, exc_info=True)
-        # 移除整個目標目錄，避免半成品被誤判為已安裝
-        try:
-            if target.exists():
-                shutil.rmtree(target)
-        except OSError:
-            pass
         on_done(False, str(exc))

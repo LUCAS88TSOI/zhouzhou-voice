@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import threading
 import time
 from typing import Optional
 
@@ -49,9 +50,7 @@ _SENSITIVE_FORMAT_NAMES = (
 )
 
 # 貼上後等幾耐先還原剪貼板（僅 restore=True 時）。
-# 由 0.15s 提升到 0.4s：俾慢應用（Electron/瀏覽器/遠端桌面）足夠時間讀取，
-# 避免未貼完就被還原成舊內容。
-_RESTORE_DELAY = 0.4
+_RESTORE_DELAY = 1.0
 
 # use_last_error=True 是必要的：ctypes.windll.X 建立的函式不會把 Win32
 # 的 LastError 存進 ctypes 的 thread-local，get_last_error() 會恆回 0 ——
@@ -303,6 +302,9 @@ class ClipboardManager:
     自動處理剪貼板的開啟/關閉和重試。
     """
 
+    _pending_restore: tuple[int, str] | None = None
+    _paste_lock = threading.Lock()
+
     @classmethod
     def get_text(cls) -> Optional[str]:
         """
@@ -346,6 +348,9 @@ class ClipboardManager:
         text: str,
         restore: bool = False,
         expect_hwnd: int = 0,
+        *,
+        restore_delay: float = _RESTORE_DELAY,
+        timings: dict[str, float] | None = None,
     ) -> bool:
         """
         透過剪貼板粘貼文字到當前應用。
@@ -365,23 +370,43 @@ class ClipboardManager:
                 盲貼會把逐字稿送進聊天室輸入框、密碼欄或程式碼中間（U9）。
 
         Returns:
-            是否成功貼上。視窗已切換或注入被擋時回 False，
-            但文字一定已在剪貼簿，呼叫端可以誠實地提示「手動 Ctrl+V」。
+            是否成功送出 Ctrl+V。目標程式實際讀取剪貼簿嘅時間由目標決定。
         """
         from utils.keyboard import KeyboardSimulator
 
+        cls._paste_lock.acquire()
         try:
-            # 1. 備份
-            original = None
-            if restore:
-                original = cls.get_text()
-
-            # 2. 寫入
-            if not cls.set_text(text):
+            started = time.monotonic()
+            if not _open_clipboard():
+                return False
+            try:
+                original = None
+                if restore:
+                    pending = cls._pending_restore
+                    original = pending[1] if pending and _clipboard_sequence() == pending[0] else _read_text()
+                written = bool(_EmptyClipboard() and _write_text(text))
+                cls._pending_restore = None
+            finally:
+                _CloseClipboard()
+            if timings is not None:
+                timings["剪貼板寫入"] = time.monotonic() - started
+            if not written:
                 logger.error("寫入剪貼板失敗，無法粘貼")
                 return False
 
-            # 3. 目標視窗校驗（handle 為 0 代表未知，一律放行）
+            started = time.monotonic()
+            time.sleep(0.02)
+            # Windows 關閉寫入用嘅剪貼簿時會發布內容。重新開啟後，
+            # 核實文字同已發布嘅序號，避免將本次寫入當成外來修改。
+            if not _open_clipboard():
+                return False
+            try:
+                if _read_text() != text:
+                    logger.warning("剪貼板已被新內容取代，取消送出 Ctrl+V")
+                    return False
+                sequence = _clipboard_sequence()
+            finally:
+                _CloseClipboard()
             current = foreground_window()
             if expect_hwnd and current and current != expect_hwnd:
                 logger.warning(
@@ -390,24 +415,46 @@ class ClipboardManager:
                 )
                 return False
 
-            # 4. 粘貼
-            time.sleep(0.02)
+            if sequence is not None and _clipboard_sequence() != sequence:
+                logger.warning("剪貼板已被新內容取代，取消送出 Ctrl+V")
+                return False
             if not KeyboardSimulator.press_ctrl_v():
                 logger.error("模擬 Ctrl+V 失敗，文字仍保留喺剪貼板")
                 return False
-
-            # 4. 恢復（成功貼上後才還原；失敗時保留結果俾用戶手動 Ctrl+V）
-            if restore and original is not None:
-                time.sleep(_RESTORE_DELAY)  # 等待粘貼完成再恢復
-                if cls.set_text(original):
-                    logger.debug("剪貼板已恢復原始內容")
-                else:
-                    logger.warning("還原剪貼板失敗，剪貼板留有識別結果")
+            if timings is not None:
+                timings["送出貼上"] = time.monotonic() - started
+            if restore and original is not None and sequence is not None:
+                pending = (sequence, original)
+                cls._pending_restore = pending
+                timer = threading.Timer(restore_delay, cls._restore_paste, args=(pending, time.monotonic()))
+                timer.daemon = True
+                timer.start()
 
             return True
         except Exception as err:  # noqa: BLE001 — 任何失敗都回報，避免被外層靜默吞掉
             logger.error("粘貼流程異常: %s", err, exc_info=True)
             return False
+        finally:
+            cls._paste_lock.release()
+
+    @classmethod
+    def _restore_paste(cls, pending: tuple[int, str], sent_at: float) -> None:
+        with cls._paste_lock:
+            if cls._pending_restore is not pending:
+                return
+            cls._pending_restore = None
+            if not _open_clipboard():
+                logger.warning("還原剪貼板失敗，無法開啟剪貼板")
+                return
+            try:
+                # 序號核對同還原都喺剪貼板鎖內，避免覆蓋期間新複製嘅內容。
+                if _clipboard_sequence() == pending[0]:
+                    if _EmptyClipboard() and _write_text(pending[1]):
+                        logger.info("剪貼板還原：送出貼上後 %.2fs", time.monotonic() - sent_at)
+                    else:
+                        logger.warning("還原剪貼板失敗")
+            finally:
+                _CloseClipboard()
 
     @classmethod
     def capture_selection(

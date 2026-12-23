@@ -75,17 +75,13 @@ class MicTestDialog(QDialog):
         self._relay.result_ready.connect(self._on_asr_result)
 
         # ── UI ──
-        lay = QVBoxLayout(self)
-        lay.setSpacing(12)
+        lay = QVBoxLayout(self, spacing=12)
 
-        self._title = QLabel()
-        self._title.setStyleSheet("font-size: 16px; font-weight: bold;")
+        self._title = QLabel(styleSheet='font-size: 16px; font-weight: bold;')
         self._title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self._title)
 
-        self._info = QLabel()
-        self._info.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._info.setWordWrap(True)
+        self._info = QLabel(alignment=Qt.AlignmentFlag.AlignCenter, wordWrap=True)
         lay.addWidget(self._info)
 
         self._vu = QProgressBar()
@@ -94,13 +90,10 @@ class MicTestDialog(QDialog):
         self._vu.setFixedHeight(22)
         lay.addWidget(self._vu)
 
-        self._db_label = QLabel()
-        self._db_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._db_label = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self._db_label)
 
-        self._result = QLabel()
-        self._result.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._result.setWordWrap(True)
+        self._result = QLabel(alignment=Qt.AlignmentFlag.AlignCenter, wordWrap=True)
         self._result.setStyleSheet("font-size: 13px; padding: 4px;")
         lay.addWidget(self._result)
 
@@ -108,19 +101,15 @@ class MicTestDialog(QDialog):
 
         # Buttons
         btn_row = QHBoxLayout()
-        self._skip_btn = QPushButton("跳過")
-        self._skip_btn.clicked.connect(self._on_skip)
-        self._act_btn = QPushButton()
-        self._act_btn.clicked.connect(self._on_action)
+        self._skip_btn = QPushButton("跳過", clicked=self._on_skip)
+        self._act_btn = QPushButton(clicked=self._on_action)
         btn_row.addWidget(self._skip_btn)
         btn_row.addStretch()
         btn_row.addWidget(self._act_btn)
         lay.addLayout(btn_row)
 
         # Timer (30ms ≈ 33fps)
-        self._timer = QTimer(self)
-        self._timer.setInterval(30)
-        self._timer.timeout.connect(self._tick)
+        self._timer = QTimer(self, interval=30, timeout=self._tick)
 
         self._go(0)
 
@@ -153,7 +142,7 @@ class MicTestDialog(QDialog):
             self._asr_recording = False
             self._asr_done = False
             self._act_btn.show()
-            if self._asr and self._asr.is_running:
+            if self._asr and (self._asr.is_running or self._asr.is_idle):
                 self._act_btn.setText("開始錄音")
                 self._act_btn.setEnabled(True)
             else:

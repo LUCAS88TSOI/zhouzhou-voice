@@ -122,9 +122,7 @@ class RecordingIndicator(QWidget):
         self._state: str = STATE_RECORDING
         self._text: str = _STATE_DEFAULT_TEXT[STATE_RECORDING]
 
-        self._pulse_timer = QTimer(self)
-        self._pulse_timer.setInterval(_TIMER_MS)
-        self._pulse_timer.timeout.connect(self._tick)
+        self._pulse_timer = QTimer(self, interval=_TIMER_MS, timeout=self._tick)
 
         self._font = QFont("Microsoft YaHei", _FONT_PT)
         self._text_rect = QRect(

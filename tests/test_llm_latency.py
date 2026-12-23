@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import llm.client as client_mod
 from llm.client import LLMClient
 from llm.provider import ProviderInfo
+from utils.config import DEFAULT_PROVIDERS
 
 # 測試用假金鑰（變數形式，避免被 pre-commit secret 掃描誤報）
 _FAKE_KEY = "fake-test-api-key"
@@ -67,6 +68,27 @@ def test_test_connection_returns_elapsed_seconds(monkeypatch):
     assert isinstance(message, str) and message
     assert isinstance(elapsed, float)
     assert elapsed >= 0.0
+
+
+def test_openai_luna_connection_uses_supported_payload(monkeypatch):
+    provider = ProviderInfo(key="openai", **{**DEFAULT_PROVIDERS["openai"], "api_key": _FAKE_KEY})
+
+    def fake_urlopen(method, url, *, body, headers, **kwargs):
+        assert method == "POST"
+        assert url == "https://api.openai.com/v1/chat/completions"
+        assert headers["Authorization"] == f"Bearer {_FAKE_KEY}"
+        assert json.loads(body) == {
+            "model": "gpt-6-luna",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "stream": False,
+            "max_completion_tokens": 8,
+            "reasoning_effort": "none",
+        }
+        return _FakeResponse(200, {"choices": [{"message": {"content": "Hi"}}]})
+
+    monkeypatch.setattr(client_mod._POOL_MANAGER, "urlopen", fake_urlopen)
+    success, message, _elapsed = LLMClient(provider).test_connection()
+    assert success and "Hi" in message
 
 
 # ─── 失敗路徑（仍要回報耗時）─────────────────────────────────

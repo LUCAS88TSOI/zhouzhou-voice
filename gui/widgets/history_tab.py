@@ -64,6 +64,7 @@ class HistoryTab(QWidget):
         self._shown = self.PAGE_SIZE
         self._keyword = ""
         self._dirty = False
+        self._pending_id: int | None = None
 
         self._build_ui()
         self._refresh_list()
@@ -107,12 +108,10 @@ class HistoryTab(QWidget):
 
         settings_row.addStretch()
 
-        self._refresh_btn = QPushButton("重新整理")
-        self._refresh_btn.clicked.connect(self._refresh_list)
+        self._refresh_btn = QPushButton("重新整理", clicked=self._refresh_list)
         settings_row.addWidget(self._refresh_btn)
 
-        self._clear_btn = QPushButton("清空全部")
-        self._clear_btn.clicked.connect(self._on_clear_all)
+        self._clear_btn = QPushButton("清空全部", clicked=self._on_clear_all)
         settings_row.addWidget(self._clear_btn)
 
         layout.addLayout(settings_row)
@@ -120,12 +119,8 @@ class HistoryTab(QWidget):
         # ── 搜尋列 ──────────────────────────────
         search_row = QHBoxLayout()
         search_row.addWidget(QLabel("搜尋："))
-        self._search_edit = QLineEdit()
-        self._search_edit.setPlaceholderText("輸入關鍵字搜尋識別結果或潤色結果…")
-        self._search_edit.setClearButtonEnabled(True)
-        self._search_timer = QTimer(self)
-        self._search_timer.setSingleShot(True)
-        self._search_timer.setInterval(self.SEARCH_DEBOUNCE_MS)
+        self._search_edit = QLineEdit(placeholderText='輸入關鍵字搜尋識別結果或潤色結果…', clearButtonEnabled=True)
+        self._search_timer = QTimer(self, singleShot=True, interval=self.SEARCH_DEBOUNCE_MS)
         self._search_timer.timeout.connect(self._apply_search)
         self._search_edit.textChanged.connect(lambda _: self._search_timer.start())
         self._search_edit.returnPressed.connect(self._apply_search)
@@ -162,23 +157,23 @@ class HistoryTab(QWidget):
         bottom_row.addWidget(self._player, stretch=1)
 
         bottom_row.addWidget(QLabel("重處理角色："))
-        self._role_combo = QComboBox()
-        self._role_combo.setMinimumWidth(120)
+        self._role_combo = QComboBox(minimumWidth=120)
         bottom_row.addWidget(self._role_combo)
 
-        self._reprocess_btn = QPushButton("重新處理")
-        self._reprocess_btn.clicked.connect(self._on_reprocess)
+        self._reprocess_btn = QPushButton("重新處理", clicked=self._on_reprocess)
         bottom_row.addWidget(self._reprocess_btn)
 
         layout.addLayout(bottom_row)
+        self._reprocess_status = QLabel(textFormat=Qt.TextFormat.PlainText, wordWrap=True)
+        layout.addWidget(self._reprocess_status)
+        self._wait_timer = QTimer(self, interval=1000, timeout=self._show_wait)
 
         # ── 記錄數量 + 載入更多 ──────────────────
         count_row = QHBoxLayout()
         self._count_label = QLabel("共 0 筆記錄")
         count_row.addWidget(self._count_label)
         count_row.addStretch()
-        self._more_btn = QPushButton("載入更多")
-        self._more_btn.clicked.connect(self._on_load_more)
+        self._more_btn = QPushButton("載入更多", clicked=self._on_load_more)
         self._more_btn.setVisible(False)
         count_row.addWidget(self._more_btn)
         layout.addLayout(count_row)
@@ -199,12 +194,14 @@ class HistoryTab(QWidget):
         self,
         custom_roles: list,
         builtin_overrides: dict,
+        active_role: str = "",
     ) -> None:
         """刷新角色下拉選單"""
         from llm.roles import get_all_roles
 
+        selected = self._role_combo.currentData()
         self._role_combo.clear()
-        self._role_combo.addItem("（僅 ASR，不使用 LLM）", "")
+        self._role_combo.addItem("還原識別原文（不用 LLM）", "")
 
         all_roles = get_all_roles(custom_roles, builtin_overrides)
         for role_id, role_cfg, is_builtin in all_roles:
@@ -212,15 +209,20 @@ class HistoryTab(QWidget):
             prefix = "（內建）" if is_builtin else "（自訂）"
             self._role_combo.addItem(f"{display} {prefix}", role_id)
 
+        index = self._role_combo.findData(active_role if selected is None else selected)
+        self._role_combo.setCurrentIndex(max(0, index))
         logger.debug("角色列表已刷新: %d 個角色", self._role_combo.count() - 1)
 
     def _refresh_list(self) -> None:
         """刷新錄音列表（只取中繼資料，音訊按需再撈）"""
+        row = self._table.currentRow()
+        selected = self._records[row].id if 0 <= row < len(self._records) else None
         self._dirty = False
         self._records = self._db.get_recent_meta(
             limit=self._shown, keyword=self._keyword,
         )
 
+        self._table.setCurrentCell(-1, -1)
         self._table.setRowCount(len(self._records))
         for row, rec in enumerate(self._records):
             # 時間
@@ -269,6 +271,8 @@ class HistoryTab(QWidget):
             btn_layout.addWidget(del_btn)
 
             self._table.setCellWidget(row, 4, btn_widget)
+            if rec.id == selected:
+                self._table.selectRow(row)
 
         total = self._db.count(keyword=self._keyword)
         loaded = len(self._records)
@@ -367,6 +371,8 @@ class HistoryTab(QWidget):
     @Slot()
     def _on_reprocess(self) -> None:
         """重新處理選中的錄音"""
+        if self._pending_id is not None:
+            return
         row = self._table.currentRow()
         if row < 0 or row >= len(self._records):
             QMessageBox.information(self, "提示", "請先選擇一條錄音記錄")
@@ -375,6 +381,35 @@ class HistoryTab(QWidget):
         record = self._records[row]
         role_id = self._role_combo.currentData() or ""
 
-        # 發射信號，由外部處理
+        if not role_id:
+            if not record.llm_text:
+                self._reprocess_status.setText("已是識別原文。請選擇重處理角色以使用 LLM。")
+                return
+            if QMessageBox.question(
+                self, "還原識別原文", "確定要清除這筆記錄的潤色結果？不會呼叫 LLM。",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return
+
+        self._pending_id = record.id
+        self._reprocess_btn.setEnabled(False)
+        self._role_combo.setEnabled(False)
+        self._wait_seconds = 0
+        self._show_wait()
+        self._wait_timer.start()
         self.reprocess_requested.emit(record.id, role_id)
         logger.info("請求重新處理錄音: id=%d, role=%s", record.id, role_id or "(無)")
+
+    def _show_wait(self) -> None:
+        self._reprocess_status.setText(f"記錄 #{self._pending_id} 處理中… {self._wait_seconds} 秒")
+        self._wait_seconds += 1
+
+    def finish_reprocess(self, record_id: int, message: str, changed: bool) -> None:
+        if self._pending_id == record_id:
+            self._wait_timer.stop()
+            self._pending_id = None
+            self._reprocess_btn.setEnabled(True)
+            self._role_combo.setEnabled(True)
+            self._reprocess_status.setText(f"記錄 #{record_id} · {message}")
+        if changed:
+            self.mark_dirty()

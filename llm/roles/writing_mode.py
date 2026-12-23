@@ -42,4 +42,5 @@ WRITING_MODE_ROLE: RoleConfig = RoleConfig(
     output_mode="typing",
     enable_history=False,  # 每次獨立潤色
     enable_hotwords=True,  # 啟用熱詞校正
+    transcript_only=True,
 )

@@ -55,8 +55,7 @@ class AudioPlayerWidget(QWidget):
         self._slider.sliderMoved.connect(self._on_seek)
         layout.addWidget(self._slider, stretch=1)
 
-        self._time_label = QLabel("0:00 / 0:00")
-        self._time_label.setMinimumWidth(80)
+        self._time_label = QLabel("0:00 / 0:00", minimumWidth=80)
         layout.addWidget(self._time_label)
 
     def _setup_player(self) -> None:

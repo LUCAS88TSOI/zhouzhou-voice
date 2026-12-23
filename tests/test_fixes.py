@@ -229,7 +229,8 @@ def test_paste_text_returns_false_when_ctrl_v_fails():
     """Ctrl+V 模擬失敗（回 False）時，paste_text 應回 False。"""
     from unittest.mock import patch
     from utils.clipboard import ClipboardManager
-    with patch.object(ClipboardManager, "set_text", return_value=True), \
+    with patch.multiple("utils.clipboard", _open_clipboard=lambda: True, _CloseClipboard=lambda: True,
+                        _EmptyClipboard=lambda: True, _write_text=lambda text: True, _read_text=lambda: "x", _clipboard_sequence=lambda: 1), \
          patch("utils.keyboard.KeyboardSimulator.press_ctrl_v", return_value=False):
         assert ClipboardManager.paste_text("x", restore=False) is False
 
@@ -238,17 +239,19 @@ def test_paste_text_swallows_exception_returns_false():
     """press_ctrl_v 拋異常時，paste_text 捕獲並回 False（不冒泡到呼叫端）。"""
     from unittest.mock import patch
     from utils.clipboard import ClipboardManager
-    with patch.object(ClipboardManager, "set_text", return_value=True), \
+    with patch.multiple("utils.clipboard", _open_clipboard=lambda: True, _CloseClipboard=lambda: True,
+                        _EmptyClipboard=lambda: True, _write_text=lambda text: True, _read_text=lambda: "x", _clipboard_sequence=lambda: 1), \
          patch("utils.keyboard.KeyboardSimulator.press_ctrl_v",
                side_effect=RuntimeError("boom")):
         assert ClipboardManager.paste_text("x", restore=False) is False
 
 
 def test_paste_text_success_returns_true():
-    """正常路徑：set_text 成功 + Ctrl+V 成功 → 回 True。"""
+    """正常路徑：寫入成功 + Ctrl+V 成功 → 回 True。"""
     from unittest.mock import patch
     from utils.clipboard import ClipboardManager
-    with patch.object(ClipboardManager, "set_text", return_value=True), \
+    with patch.multiple("utils.clipboard", _open_clipboard=lambda: True, _CloseClipboard=lambda: True,
+                        _EmptyClipboard=lambda: True, _write_text=lambda text: True, _read_text=lambda: "x", _clipboard_sequence=lambda: 1), \
          patch("utils.keyboard.KeyboardSimulator.press_ctrl_v", return_value=True):
         assert ClipboardManager.paste_text("x", restore=False) is True
 
@@ -344,7 +347,7 @@ def test_history_saved_before_paste_in_process_audio():
     except ImportError:
         return  # 依賴不可用 — 優雅跳過
     src = inspect.getsource(VoiceApp._process_audio)
-    insert_call = "recording_db.insert"
+    insert_call = "self._save_flow_recording(gen, audio_bytes, rec_duration, asr_raw_text"
     assert insert_call in src
     assert "paste_text" in src
     assert src.index(insert_call) < src.index("paste_text"), \

@@ -25,7 +25,8 @@ logger = get_logger("provider_combo")
 
 # 預設只顯示這些供應商（其餘隱藏但 config／key 保留，可逆）。
 # 空集合 = 顯示全部。日後想加回供應商，改這裡即可。
-VISIBLE_PROVIDERS: frozenset[str] = frozenset({"google", "siliconflow"})
+# custom = 任何 OpenAI 兼容服務（自填 API URL）。
+VISIBLE_PROVIDERS: frozenset[str] = frozenset({"openai", "google", "siliconflow", "openrouter", "custom"})
 
 
 def visible_provider_entries(
@@ -124,7 +125,7 @@ class ProviderCombo(QComboBox):
 
     # ─── 內部方法 ──────────────────────────────────────
 
-    def _populate(self, providers: Dict[str, Dict[str, Any]]) -> None:
+    def _populate(self, providers: dict[str, dict[str, Any]]) -> None:
         """從 providers 字典填充下拉選單。"""
         self.clear()
         self._entries.clear()

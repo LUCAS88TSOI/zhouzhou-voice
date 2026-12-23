@@ -2,10 +2,19 @@
 
 最新版本在最前。打包好的 Windows 版下載見 **[Releases](https://github.com/LUCAS88TSOI/zhouzhou-voice-releases/releases)**。
 
-## [未發佈]
+## [3.9.11] - 2026-12-23 — 修復自動更新
 
-### 已知問題
-- v3.5.6 至 v3.9.10 的自動更新不能使用，請[手動下載](https://github.com/LUCAS88TSOI/zhouzhou-voice-releases/releases/latest)最新版，解壓到新資料夾後執行。設定不會遺失（[議題 6](https://github.com/LUCAS88TSOI/zhouzhou-voice/issues/6)）。
+v3.9.10 或更早版本不能自動更新，請[手動下載](https://github.com/LUCAS88TSOI/zhouzhou-voice-releases/releases/latest)一次，解壓到新資料夾後執行。設定不會遺失（[議題 6](https://github.com/LUCAS88TSOI/zhouzhou-voice/issues/6)）。
+
+### 修復
+- 自動更新的下載、安裝和重新開啟全部失效。失敗時顯示原因並提供手動下載，安裝失敗會還原舊版。
+- 安裝版的「開機自動啟動」指向不存在的檔案。
+- LLM 潤色失敗或內容被截斷時仍當作成功。
+### 新增
+- 語音識別可選 OpenRouter 雲端模型（需自備 API Key，音訊會上傳）。預設仍在本機識別。
+- 本機模型 Qwen3-ASR-1.7B，可在設定頁下載（約 2.3 GB）。
+- LLM 潤色新增 OpenAI、OpenRouter 和自定義服務商。
+- 語音模型常駐；貼上後剪貼簿的還原時間可調整。
 
 ## [3.9.10] - 2026-11-12 — 伺服器模式
 ### 新增

@@ -47,3 +47,17 @@ def test_toggle_reflected(panel):
     panel._server_enabled_check.setChecked(True)
     panel._server_port_spin.setValue(30000)
     assert panel.get_config().server == ServerConfig(enabled=True, port=30000)
+
+
+def test_lite_checkbox_round_trip(panel):
+    cfg = dataclasses.replace(AppConfig(), server=ServerConfig(enabled=True, lite=True))
+    panel.load_config(cfg)
+    assert panel._server_lite_check.isChecked()
+    assert panel.get_config().server.lite is True
+
+
+def test_lite_checkbox_disabled_when_server_off(panel):
+    panel._server_enabled_check.setChecked(False)
+    assert not panel._server_lite_check.isEnabled()
+    panel._server_enabled_check.setChecked(True)
+    assert panel._server_lite_check.isEnabled()

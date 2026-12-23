@@ -92,17 +92,25 @@ class TestCtrlVChecksInjectionResult:
 class TestPasteChecksTargetWindow:
     @pytest.fixture
     def clip(self, monkeypatch):
+        import utils.clipboard as cb
         from utils.clipboard import ClipboardManager
 
         written: list[str] = []
         pasted: list[int] = []
-        monkeypatch.setattr(
-            ClipboardManager, "set_text",
-            classmethod(lambda cls, t: written.append(t) or True),
-        )
-        monkeypatch.setattr(
-            ClipboardManager, "get_text", classmethod(lambda cls: "原本內容"),
-        )
+        monkeypatch.setattr(cb, "_open_clipboard", lambda: True)
+        published = []
+
+        def close():
+            if len(written) > len(published):
+                published[:] = written
+            return True
+
+        monkeypatch.setattr(cb, "_CloseClipboard", close)
+        monkeypatch.setattr(cb, "_EmptyClipboard", lambda: True)
+        monkeypatch.setattr(cb, "_clipboard_sequence", lambda: len(written) + len(published))
+        monkeypatch.setattr(cb, "_write_text", lambda text: written.append(text) or True)
+        monkeypatch.setattr(cb, "_read_text", lambda: written[-1] if written else "原本內容")
+        monkeypatch.setattr(ClipboardManager, "_pending_restore", None)
         monkeypatch.setattr(
             KeyboardSimulator, "press_ctrl_v",
             classmethod(lambda cls: pasted.append(1) or True),
@@ -129,12 +137,27 @@ class TestPasteChecksTargetWindow:
     def test_switched_window_still_leaves_text_on_clipboard(
         self, clip, monkeypatch,
     ) -> None:
-        """UI 會說「結果已在剪貼簿，可手動 Ctrl+V」—— 這句話必須是真的。"""
+        """視窗已切換仍可喺剪貼簿取得本次結果。"""
         import utils.clipboard as cb
 
         monkeypatch.setattr(cb, "foreground_window", lambda: 9999)
         clip.paste_text("識別結果", expect_hwnd=1234)
         assert "識別結果" in clip._written
+
+    @pytest.mark.parametrize("external_copy", [False, True])
+    def test_restore_is_deferred_and_respects_new_copies(self, clip, monkeypatch, external_copy):
+        import utils.clipboard as cb
+        from unittest.mock import Mock
+
+        timer = Mock()
+        monkeypatch.setattr(cb.threading, "Timer", timer)
+        assert clip.paste_text("本次結果", restore=True, restore_delay=1.2)
+        assert clip._written == ["本次結果"]
+        assert timer.call_args.args[0] == 1.2
+        if external_copy:
+            clip._written.append("新複製內容")
+        timer.call_args.args[1](*timer.call_args.kwargs["args"])
+        assert clip._written[-1] == ("新複製內容" if external_copy else "原本內容")
 
     def test_no_expectation_means_no_check(self, clip, monkeypatch) -> None:
         """檔案轉錄等路徑沒有「目標視窗」概念，不該被擋。"""
@@ -142,6 +165,14 @@ class TestPasteChecksTargetWindow:
 
         monkeypatch.setattr(cb, "foreground_window", lambda: 9999)
         assert clip.paste_text("結果") is True
+
+    def test_new_copy_before_paste_does_not_send_ctrl_v(self, clip, monkeypatch):
+        import utils.clipboard as cb
+
+        monkeypatch.setattr(cb.time, "sleep", lambda _: clip._written.append("外部新複製內容"))
+        assert not clip.paste_text("本次結果")
+        assert clip._pasted == []
+        assert clip._written[-1] == "外部新複製內容"
 
     def test_unknown_current_window_does_not_block(self, clip, monkeypatch) -> None:
         """偵測失敗就放行 —— 不能因為 API 拿不到 handle 就癱瘓主功能。"""

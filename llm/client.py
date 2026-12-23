@@ -13,17 +13,20 @@
 from __future__ import annotations
 
 import json
+import re
 import socket
 import time
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 from urllib.parse import urlparse
 
 import certifi
 import urllib3
 
 from llm.provider import ProviderInfo
+from llm.thinking import is_openai_luna
+from utils.config import PROVIDER_PARAM_SUPPORT
 from utils.logger import get_logger
 from utils.secrets import redact, safe_url
 
@@ -97,41 +100,38 @@ class ChatRequest:
     # 可覆蓋上方內建參數（用戶明示指細控制權交畀佢）。
     extra_params: dict[str, Any] = field(default_factory=dict)
 
-    _OPTIONAL_PARAMS: tuple[str, ...] = (
-        "top_p", "frequency_penalty", "presence_penalty", "do_sample",
-    )
-    # 結構性 key 唔可以畀 A（逃生門）覆蓋——{"stream": false} 會令程式收到
-    # 非串流但照解析 SSE，輸出靜默空白。temperature/max_tokens 等先係
-    # 「生成參數」，先至係逃生門嘅合法範圍。
-    _STRUCTURAL_KEYS: frozenset[str] = frozenset({"model", "messages", "stream"})
+    output_token_cap: int = 0
+    _DEFAULTS: ClassVar = {
+        "temperature": 0.3, "top_p": 1.0, "frequency_penalty": 0.0,
+        "presence_penalty": 0.0, "do_sample": True,
+    }
+    _STRUCTURAL_KEYS: ClassVar = frozenset({"model", "messages", "stream"})
+    _LIMITS: ClassVar = frozenset({"max_tokens", "max_completion_tokens"})
 
     def to_payload(self, exclude: frozenset[str] | None = None) -> dict[str, Any]:
-        """轉為 API 請求的 JSON body，可排除指定可選參數。"""
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "messages": list(self.messages),
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
-            "stream": self.stream,
-        }
-        skip = exclude or frozenset()
-        for name in self._OPTIONAL_PARAMS:
-            if name in skip:
-                continue
-            value = getattr(self, name)
-            if value is not None:
-                payload[name] = value
-        # 額外參數最後合併——A 逃生門有權覆蓋內建（例如用戶指明 temperature）。
-        # 但結構性 key（model/messages/stream）停用，避免破壞串流契約。
-        for name, value in self.extra_params.items():
-            if name in skip or name in self._STRUCTURAL_KEYS:
-                continue
-            payload[name] = value
-        # 剝除（exclude）要**無條件**套用——唔可以只跳過 optional/extra，否則
-        # A 覆蓋咗內建 temperature 後，exclude={"temperature"} 重試仍會送出內建
-        # 值，實際並冇剝走（reviewer 揪出）。
-        for name in skip:
-            payload.pop(name, None)
+        """未驗證模型沿用服務端預設。保留手調值及進階 JSON，保護請求格式與上限。"""
+        payload: dict[str, Any] = {}
+        supported = PROVIDER_PARAM_SUPPORT.get(self.provider_key, self._DEFAULTS)
+        for key, default in self._DEFAULTS.items():
+            value = getattr(self, key)
+            if key in supported and value is not None and value != default:
+                payload[key] = value
+        payload.update(self.extra_params)
+        payload.update(model=self.model, messages=list(self.messages), stream=self.stream)
+        if is_openai_luna(self.provider_key, self.model):
+            for key in self._DEFAULTS:
+                payload.pop(key, None)
+        for key in (exclude or frozenset()) - self._STRUCTURAL_KEYS - self._LIMITS:
+            payload.pop(key, None)
+
+        limit = "max_completion_tokens" if self.provider_key == "openai" else "max_tokens"
+        if "max_completion_tokens" in payload:
+            limit = "max_completion_tokens"
+        tokens = payload.pop("max_tokens", self.max_tokens)
+        tokens = payload.pop("max_completion_tokens", tokens)
+        if type(tokens) is not int or tokens < 1:
+            tokens = self.max_tokens
+        payload[limit] = min(tokens, self.output_token_cap) if self.output_token_cap else tokens
         return payload
 
 
@@ -187,10 +187,12 @@ class LLMClient:
         timeout: int = _DEFAULT_TIMEOUT,
         thinking_params: dict[str, Any] | None = None,
         extra_params: dict[str, Any] | None = None,
+        output_token_cap: int = 0,
     ) -> None:
         self._provider = provider
         self._temperature = temperature
         self._max_tokens = max_tokens
+        self._output_token_cap = output_token_cap
         self._top_p = top_p
         self._frequency_penalty = frequency_penalty
         self._presence_penalty = presence_penalty
@@ -303,69 +305,15 @@ class LLMClient:
         """內部實作：串流 chat，把警告 append 到外部傳入的 list。"""
         request = self._build_chat_request(messages, stream)
 
-        headers = {
-            **self._headers,
-            "Accept": "text/event-stream",
-        }
-        payload = json.dumps(request.to_payload()).encode("utf-8")
-
-        try:
-            response = _POOL_MANAGER.urlopen(
-                "POST",
-                self._endpoint,
-                body=payload,
-                headers=headers,
-                preload_content=False,  # 串流：不預載全部內容
-                timeout=urllib3.Timeout(
-                    connect=10,
-                    read=self._timeout,
-                ),
-            )
-        except urllib3.exceptions.ReadTimeoutError:
-            # 唔好講成「網路連線失敗」—— 呢個 case 網路完全冇事，係服務商
-            # 遲遲未送 HTTP header（模型排隊／推理中）。舊訊息令用戶去查網路
-            # 同 API Key，查極都查唔到（2026-08-23 用戶回報）。
-            msg = _slow_provider_msg(self._timeout)
-            logger.error(msg)
-            raise RuntimeError(msg)
-        except urllib3.exceptions.HTTPError as err:
-            msg = redact(f"網路連線失敗：{err}", self._provider.api_key)
-            logger.error(msg)
-            raise RuntimeError(msg)
-        except (socket.timeout, TimeoutError):
-            msg = f"連線逾時（{self._timeout} 秒）"
-            logger.error(msg)
-            raise RuntimeError(msg)
-
-        # HTTP 400 → 容錯重試（移除不支援的可選參數）
-        if response.status == 400:
-            error_body = self._read_response_body(response)
-            response.release_conn()
-            excluded = self._identify_unsupported_params(request, error_body)
-            if excluded:
-                for p in sorted(excluded):
-                    warnings.append(f"已自動移除參數 {p}（服務商不支援）")
-                logger.warning("容錯重試：移除參數 %s", excluded)
-                retry_payload = json.dumps(request.to_payload(exclude=excluded)).encode("utf-8")
-                try:
-                    response = _POOL_MANAGER.urlopen(
-                        "POST",
-                        self._endpoint,
-                        body=retry_payload,
-                        headers=headers,
-                        preload_content=False,
-                        timeout=urllib3.Timeout(connect=10, read=self._timeout),
-                    )
-                except urllib3.exceptions.HTTPError as err:
-                    msg = redact(f"網路連線失敗：{err}", self._provider.api_key)
-                    logger.error(msg)
-                    raise RuntimeError(msg)
-                except (socket.timeout, TimeoutError):
-                    msg = f"連線逾時（{self._timeout} 秒）"
-                    logger.error(msg)
-                    raise RuntimeError(msg)
+        logger.info("開始 LLM 串流請求：%s / %s", self._provider.key, self._provider.model)
+        response = self._send(request, warnings, should_stop)
+        if response is None:
+            if meta is not None:
+                meta["stopped"] = True
+            return
 
         # 檢查 HTTP 狀態碼
+        logger.info("LLM 收到 HTTP %d：%s / %s", response.status, self._provider.key, self._provider.model)
         if response.status != 200:
             body = self._read_response_body(response)
             body = redact(body, self._provider.api_key)
@@ -401,6 +349,8 @@ class LLMClient:
             yield from self._parse_sse_stream(
                 response, _local_meta, should_stop, deadline,
             )
+            if not (_local_meta.get("done") or _local_meta.get("finish_reason") or _local_meta.get("stopped")):
+                raise RuntimeError("LLM 串流提前結束，沒有收到完成訊號")
             completed = True
         except Exception as err:
             msg = f"串流解析錯誤：{err}"
@@ -408,17 +358,10 @@ class LLMClient:
             raise RuntimeError(msg)
         finally:
             if completed and not _local_meta.get("stopped"):
-                # `[DONE]` 之後仲有 chunked terminator 未讀 —— release_conn()
-                # 唔檢查連線是否已排空，未排空就放返池等於留低髒連線。
-                # drain_conn() 係 urllib3 官方做法：讀走殘留（正常情況只得幾個
-                # bytes）。端點喺 [DONE] 之後死唔閉嘴時最壞卡一個 read timeout，
-                # 有界，之後 release 一條已斷的連線亦無害。
-                drain = getattr(response, "drain_conn", None)
-                if drain is not None:
-                    try:
-                        drain()
-                    except Exception:
-                        pass
+                # [DONE] 已是完整回覆。未讀完的 socket 不可回收或同步等候尾包。
+                isclosed = getattr(response, "isclosed", None)
+                if isclosed is not None and not isclosed():
+                    response.close()
                 response.release_conn()
             else:
                 # 任何提早中止（逾時、外層 break 觸發 GeneratorExit、解析例外）
@@ -470,68 +413,45 @@ class LLMClient:
         """
         request = self._build_chat_request(messages, stream=False)
 
-        headers = {
-            **self._headers,
-            "Accept": "application/json",
-        }
-        payload = json.dumps(request.to_payload()).encode("utf-8")
-
         try:
-            response = _POOL_MANAGER.urlopen(
-                "POST",
-                self._endpoint,
-                body=payload,
-                headers=headers,
-                preload_content=True,
-                timeout=urllib3.Timeout(
-                    connect=10,
-                    read=self._timeout,
-                ),
-            )
-        except urllib3.exceptions.HTTPError as err:
-            logger.error("HTTP 請求失敗: %s", err)
-            return ""
-        except (socket.timeout, TimeoutError):
-            logger.error("請求超時 (%d 秒): %s", self._timeout, self._endpoint)
-            return ""
-
-        # HTTP 400 → 容錯重試
-        if response.status == 400:
-            error_body = response.data.decode("utf-8", errors="replace")[:500]
-            excluded = self._identify_unsupported_params(request, error_body)
-            if excluded:
-                for p in sorted(excluded):
-                    warnings.append(f"已自動移除參數 {p}（服務商不支援）")
-                logger.warning("容錯重試：移除參數 %s", excluded)
-                retry_payload = json.dumps(request.to_payload(exclude=excluded)).encode("utf-8")
-                try:
-                    response = _POOL_MANAGER.urlopen(
-                        "POST",
-                        self._endpoint,
-                        body=retry_payload,
-                        headers=headers,
-                        preload_content=True,
-                        timeout=urllib3.Timeout(connect=10, read=self._timeout),
-                    )
-                except urllib3.exceptions.HTTPError as err:
-                    logger.error("HTTP 請求失敗: %s", err)
-                    return ""
-                except (socket.timeout, TimeoutError):
-                    logger.error("請求超時 (%d 秒): %s", self._timeout, self._endpoint)
-                    return ""
-
-        if response.status != 200:
-            body = response.data.decode("utf-8", errors="replace")[:500]
-            body = redact(body, self._provider.api_key)
-            logger.error("HTTP %d 錯誤: %s", response.status, body)
-            return ""
-
-        try:
-            parsed = self._parse_sync_response(response)
-            return parsed.content
+            response = self._send(request, warnings)
+            if response.status != 200:
+                logger.error("同步請求 HTTP %d", response.status)
+                return ""
+            return self._parse_sync_response(response).content
         except Exception as err:
-            logger.error("回應解析失敗: %s", err)
+            logger.error("同步請求失敗：%s", type(err).__name__)
             return ""
+
+    def _send(self, request: ChatRequest, warnings: list[str], should_stop=None):
+        """只為明確拒絕的生成參數重送一次，其他錯誤保留原回應。"""
+        headers = {**self._headers, "Accept": "text/event-stream" if request.stream else "application/json"}
+        excluded = frozenset()
+        while True:
+            try:
+                response = _POOL_MANAGER.urlopen(
+                    "POST", self._endpoint, headers=headers,
+                    body=json.dumps(request.to_payload(excluded)).encode("utf-8"),
+                    preload_content=not request.stream,
+                    timeout=urllib3.Timeout(connect=min(10, self._timeout), read=self._timeout),
+                )
+            except urllib3.exceptions.ReadTimeoutError as err:
+                raise RuntimeError(_slow_provider_msg(self._timeout)) from err
+            except urllib3.exceptions.HTTPError as err:
+                raise RuntimeError(redact(f"網路連線失敗：{err}", self._provider.api_key)) from err
+            except (socket.timeout, TimeoutError) as err:
+                raise RuntimeError(f"連線逾時（{self._timeout} 秒）") from err
+            if response.status != 400 or excluded:
+                return response
+            excluded = self._identify_unsupported_params(request, self._read_response_body(response))
+            if not excluded:
+                return response
+            if request.stream:
+                response.release_conn()
+            if should_stop and should_stop():
+                return None
+            warnings.extend(f"已自動移除參數 {p}（服務商不支援）" for p in sorted(excluded))
+            logger.warning("容錯重試：移除參數 %s", excluded)
 
     def test_connection(self, timeout: int = 10) -> tuple[bool, str, float]:
         """
@@ -548,9 +468,13 @@ class LLMClient:
         request = ChatRequest(
             messages=({"role": "user", "content": "Hi"},),
             model=self._provider.model,
-            temperature=0.1,
-            max_tokens=8,
+            temperature=0.3,
+            max_tokens=8, output_token_cap=self._output_token_cap,
             stream=False,
+            provider_key=self._provider.key,
+            extra_params={"reasoning_effort": "none"} if is_openai_luna(
+                self._provider.key, self._provider.model,
+            ) else {},
         )
 
         headers = {
@@ -577,14 +501,8 @@ class LLMClient:
             return False, f"連線超時（{timeout} 秒）：請檢查網路或 API URL", elapsed
 
         elapsed = time.perf_counter() - start
-        body = response.data.decode("utf-8", errors="replace")
-        # 防止 API 回應中意外洩露 API Key
-        body = redact(body, self._provider.api_key)
-
-        # 4xx：回應 body 由第三方端點控制，可能含 PII 或截斷／變形的 key，
-        # 故只寫入（已 redact 的）log 供 debug，UI 一律用固定文案，避免敏感資料外洩。
         if response.status != 200:
-            logger.warning("測試連接失敗 HTTP %d: %s", response.status, body[:200])
+            logger.warning("測試連接失敗 HTTP %d", response.status)
         if response.status == 401:
             return False, "API Key 無效（HTTP 401）", elapsed
         if response.status == 403:
@@ -598,14 +516,11 @@ class LLMClient:
 
         try:
             parsed = self._parse_sync_response(response)
-            reply_preview = (
-                parsed.content[:50] if parsed.content else "(空回覆)"
-            )
-            # 成功回覆內容亦來自第三方，異常端點下可能含 key，一併 redact 再上 UI
-            if self._provider.api_key:
-                reply_preview = reply_preview.replace(
-                    self._provider.api_key, "[REDACTED]"
-                )
+            if parsed.finish_reason == "length":
+                return False, "已連線，但測試輸出達到上限，未能確認完整回覆", elapsed
+            if not parsed.content.strip() or parsed.finish_reason not in ("stop", "unknown", None):
+                return False, "已連線，但模型沒有回傳有效文字", elapsed
+            reply_preview = redact(parsed.content, self._provider.api_key)[:50]
             return True, f"連接成功！模型回應：{reply_preview}", elapsed
         except Exception as err:
             return False, f"回應解析失敗：{err}", elapsed
@@ -624,6 +539,7 @@ class LLMClient:
             model=self._provider.model,
             temperature=self._temperature,
             max_tokens=self._max_tokens,
+            output_token_cap=self._output_token_cap,
             stream=stream,
             top_p=self._top_p,
             frequency_penalty=self._frequency_penalty,
@@ -638,46 +554,28 @@ class LLMClient:
         request: ChatRequest,
         error_body: str,
     ) -> frozenset[str]:
-        """
-        識別請求中不被服務商支援的可選參數。
-
-        優先嘗試從錯誤訊息中識別具體參數名；
-        若無法識別，則根據 PROVIDER_PARAM_SUPPORT 矩陣判斷。
-        """
-        from utils.config import PROVIDER_PARAM_SUPPORT
-
-        # 收集本次請求中實際發送的可選參數
-        sent_optional: set[str] = set()
-        for name in ChatRequest._OPTIONAL_PARAMS:
-            if getattr(request, name) is not None:
-                sent_optional.add(name)
-        # A／B 送嘅額外參數同樣要納入剝除 —— 唔可以用戶填咗個唔支援嘅 key
-        # 就令成個請求 400 卡死。注意 exclude 重試之後 to_payload 已跳過，
-        # 呢度唔會再見到已剝走嘅 key（但保險起見照加）。
-        sent_optional.update(request.extra_params.keys())
-
-        if not sent_optional:
+        """只移除明確指出不支援的生成選項，保留路由、資料政策及預算欄位。"""
+        body = error_body.lower()
+        try:
+            data = json.loads(body)
+        except ValueError:
+            data = None
+        error = data.get("error", data) if isinstance(data, dict) else data
+        if isinstance(error, dict):
+            body = " ".join(str(error.get(key, "")) for key in ("code", "message", "param"))
+        elif isinstance(error, str):
+            body = error
+        if not re.search(r"unsupported|not[ _-]+support|unknown parameter|unrecognized|not allowed|不支[援持]", body):
             return frozenset()
-
-        # 嘗試從錯誤訊息中識別具體參數
-        body_lower = error_body.lower()
-        mentioned: set[str] = set()
-        for name in sent_optional:
-            if name in body_lower:
-                mentioned.add(name)
-
-        if mentioned:
-            return frozenset(mentioned)
-
-        # 無法從錯誤訊息識別 → 用支援矩陣判斷
-        supported = PROVIDER_PARAM_SUPPORT.get(request.provider_key)
-        if supported is not None:
-            unsupported = sent_optional - supported
-            if unsupported:
-                return frozenset(unsupported)
-
-        # provider_key 未知或全部都在支援集 → 移除所有可選參數
-        return frozenset(sent_optional)
+        candidates = set(request._DEFAULTS) | {
+            "top_k", "reasoning_effort", "enable_thinking", "thinking_budget", "min_p", "seed",
+        }
+        if isinstance(error, dict) and isinstance(error.get("param"), str):
+            candidates.intersection_update({error["param"]})
+        return frozenset(
+            name for name in candidates.intersection(request.to_payload())
+            if re.search(rf"\b{name}\b", body)
+        )
 
     @staticmethod
     def _build_endpoint(api_url: str) -> str:
@@ -762,6 +660,8 @@ class LLMClient:
                         meta.get("reasoning_chars", 0) + len(reasoning)
                     )
                 if is_done:
+                    if meta is not None:
+                        meta["done"] = True
                     logger.debug("SSE 串流結束: 收到 [DONE]")
                     return
                 if reason and meta is not None:
@@ -772,6 +672,9 @@ class LLMClient:
                     _notify_progress(should_stop)
                 if content:
                     yield content
+                # 單一選項已完結，毋須再等供應商送 [DONE] 或關閉連線。
+                if reason:
+                    return
 
             # 對端只送 bytes 唔送換行 → buffer 會無限增長
             if len(buffer) > _MAX_SSE_LINE_BYTES:
@@ -783,7 +686,9 @@ class LLMClient:
             content, reason, is_done, _reasoning = LLMClient._parse_sse_line(
                 bytes(buffer)
             )
-            if not is_done:
+            if is_done and meta is not None:
+                meta["done"] = True
+            elif not is_done:
                 if reason and meta is not None:
                     meta["finish_reason"] = reason
                 if content:
@@ -805,6 +710,12 @@ class LLMClient:
         該路徑沿用舊契約「一次迭代＝一行」：真 urllib3 會連 `\n` 一齊 yield，
         假物件唔一定會，所以缺行結束符時補返一個，令下游統一用同一套分行邏輯。
         """
+        # 非 chunked 串流用 read() 會等滿整塊，期間即使已有 [DONE] 也無法退出。
+        read1 = getattr(response, "read1", None)
+        if read1 is not None and hasattr(getattr(response, "_fp", response), "read1"):
+            while chunk := read1(_SSE_READ_CHUNK_BYTES):
+                yield chunk
+            return
         stream = getattr(response, "stream", None)
         if stream is None:
             for line in response:
@@ -851,9 +762,11 @@ class LLMClient:
 
         try:
             data = json.loads(data_str)
-        except json.JSONDecodeError:
-            logger.debug("SSE 行 JSON 解析跳過: %s", data_str[:80])
-            return "", "", False, False
+        except json.JSONDecodeError as err:
+            raise RuntimeError("LLM 串流資料不完整") from err
+
+        if data.get("error") or any(c.get("error") for c in data.get("choices", [])):
+            raise RuntimeError("服務商在串流中回報錯誤，已捨棄不完整回覆")
 
         return (
             _extract_delta_content(data),
@@ -874,7 +787,7 @@ class LLMClient:
 
         choices = data.get("choices", [])
         if not choices:
-            logger.warning("API 回應無 choices: %s", body[:200])
+            logger.warning("API 回應無 choices")
             return ChatResponse(
                 content="", total_tokens=0, finish_reason="error"
             )
@@ -882,6 +795,8 @@ class LLMClient:
         first_choice = choices[0]
         message = first_choice.get("message", {})
         content = message.get("content", "")
+        if not isinstance(content, str):
+            content = ""
         finish_reason = first_choice.get("finish_reason", "unknown")
 
         usage = data.get("usage", {})

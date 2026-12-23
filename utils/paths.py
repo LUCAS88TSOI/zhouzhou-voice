@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import sys
 from pathlib import Path
 
@@ -29,9 +30,20 @@ def _get_app_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def _get_app_exe() -> Path:
+    """取得目前進程真正的執行檔。
+
+    Nuitka 打包後 sys.executable 指向不存在的 python.exe，不可用來重開程式。
+    """
+    buf = ctypes.create_unicode_buffer(32768)
+    ctypes.windll.kernel32.GetModuleFileNameW(None, buf, len(buf))
+    return Path(buf.value or sys.executable).resolve()
+
+
 IS_PACKAGED: bool = _is_packaged()
 
 APP_ROOT: Path = _get_app_root()
+APP_EXE: Path = _get_app_exe()
 MODELS_DIR: Path = APP_ROOT / "models"
 ASSETS_DIR: Path = APP_ROOT / "assets"
 ICON_PATH: Path = ASSETS_DIR / "icon.ico"

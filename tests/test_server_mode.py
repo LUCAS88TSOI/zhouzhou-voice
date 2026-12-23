@@ -30,9 +30,12 @@ class TestServerConfig:
         assert 1024 <= cfg.server.port <= 65535
 
     def test_round_trip(self):
-        cfg = replace(AppConfig(), server=ServerConfig(enabled=True, port=23456))
+        cfg = replace(AppConfig(), server=ServerConfig(enabled=True, port=23456, lite=True))
         back = _dict_to_config(_config_to_dict(cfg))
-        assert back.server == ServerConfig(enabled=True, port=23456)
+        assert back.server == ServerConfig(enabled=True, port=23456, lite=True)
+
+    def test_lite_default_false(self):
+        assert ServerConfig().lite is False
 
     def test_bad_port_falls_back(self):
         assert ServerConfig(port="abc").port == ServerConfig().port
@@ -43,7 +46,7 @@ class TestServerConfig:
 class TestLiteInitialize:
     def test_server_mode_skips_recorder_hotkey_llm(self, monkeypatch):
         va = _make_app()
-        cfg = replace(AppConfig(), server=ServerConfig(enabled=True))
+        cfg = replace(AppConfig(), server=ServerConfig(enabled=True, lite=True))
         monkeypatch.setattr("app.app.ConfigManager.load", staticmethod(lambda: cfg))
         monkeypatch.setattr("app.app.ConfigManager.cleanup_temp_files", staticmethod(lambda: None))
         monkeypatch.setattr("app.app.setup_logging", lambda: None)
@@ -83,6 +86,34 @@ class TestLiteInitialize:
 
         assert "_init_server" not in called
         assert "_init_recorder" in called
+
+
+class TestFullModeWithServer:
+    def test_full_app_plus_server(self, monkeypatch):
+        """enabled 但非精簡：完整功能照開，另外加開接口。"""
+        va = _make_app()
+        cfg = replace(AppConfig(), server=ServerConfig(enabled=True, lite=False))
+        monkeypatch.setattr("app.app.ConfigManager.load", staticmethod(lambda: cfg))
+        monkeypatch.setattr("app.app.ConfigManager.cleanup_temp_files", staticmethod(lambda: None))
+        monkeypatch.setattr("app.app.setup_logging", lambda: None)
+        va._lifecycle = MagicMock()
+        called: list[str] = []
+        for name in ("_init_recorder", "_init_hotkey", "_init_repolish_hotkey",
+                     "_init_polish_selection_hotkey", "_init_target_window_tracker",
+                     "_init_llm", "_init_asr", "_init_text_processor", "_init_hotword",
+                     "_init_recording_db", "_init_gui", "_init_server"):
+            monkeypatch.setattr(va, name, lambda n=name: called.append(n))
+
+        va._initialize()
+
+        for needed in ("_init_recorder", "_init_hotkey", "_init_llm", "_init_gui", "_init_server"):
+            assert needed in called, needed
+        assert called.index("_init_server") > called.index("_init_asr")
+
+    def test_lite_without_enabled_is_ignored(self):
+        assert ServerConfig(enabled=False, lite=True).is_lite is False
+        assert ServerConfig(enabled=True, lite=True).is_lite is True
+        assert ServerConfig(enabled=True, lite=False).is_lite is False
 
 
 class TestServerTranscribe:

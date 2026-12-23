@@ -131,6 +131,7 @@ class TestRunPolishSelection:
             "潤色後文字",
             restore=va._config.output.restore_clip,
             expect_hwnd=va._target_hwnd,
+            restore_delay=va._config.output.restore_clip_delay,
         )
         statuses = [
             c.args[1][1] for c in mock_gui.call_args_list
@@ -163,6 +164,7 @@ class TestRunPolishSelection:
             "原文",
             restore=va._config.output.restore_clip,
             expect_hwnd=va._target_hwnd,
+            restore_delay=va._config.output.restore_clip_delay,
         )
         # 記錄現行行為：LLM 失敗仍以「完成」收尾（狀態列語意屬既有 code review 記錄，非本測試範圍）
         statuses = [

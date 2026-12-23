@@ -59,6 +59,7 @@ class LlmBenchmarkDialog(QDialog):
         candidate_models: list[str],
         preselected: list[str] | None = None,
         parent: QWidget | None = None,
+        output_token_cap: int = 0,
     ) -> None:
         super().__init__(parent)
         # Final：建構後不變，故背景測試線程讀取它們是線程安全的
@@ -68,13 +69,8 @@ class LlmBenchmarkDialog(QDialog):
         # 去重保序的候選模型
         self._candidates = list(dict.fromkeys(m for m in candidate_models if m))
 
-        # 首次（無保存）預設全選，方便一鍵測試；其後沿用保存的選擇
-        preselected = preselected or []
-        self._default_checked = (
-            set(preselected) if preselected else set(self._candidates)
-        )
-
-        # 結果累積（model -> BenchmarkRow），用於即時排序顯示
+        self._output_token_cap = output_token_cap
+        self._default_checked = set(preselected or [])
         self._rows: dict[str, BenchmarkRow] = {}
         self._cancel = threading.Event()
         self._expected = 0
@@ -94,12 +90,11 @@ class LlmBenchmarkDialog(QDialog):
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
 
-        layout.addWidget(QLabel("勾選要測試的模型（只測你選取的）："))
+        self._cost_hint = QLabel()
+        layout.addWidget(self._cost_hint)
 
         # 搜尋過濾：模型清單太雜時可快速篩選（只影響顯示，不改已勾選狀態）
-        self._filter = QLineEdit()
-        self._filter.setPlaceholderText("搜尋模型名稱…")
-        self._filter.setClearButtonEnabled(True)
+        self._filter = QLineEdit(placeholderText='搜尋模型名稱…', clearButtonEnabled=True)
         self._filter.textChanged.connect(self._apply_filter)
         layout.addWidget(self._filter)
 
@@ -115,6 +110,8 @@ class LlmBenchmarkDialog(QDialog):
                 else Qt.CheckState.Unchecked
             )
             self._list.addItem(item)
+        self._list.itemChanged.connect(self._show_cost_hint)
+        self._show_cost_hint()
         layout.addWidget(self._list)
 
         # 選取操作列
@@ -126,8 +123,7 @@ class LlmBenchmarkDialog(QDialog):
         sel_row.addWidget(btn_all)
         sel_row.addWidget(btn_none)
         sel_row.addStretch(1)
-        self._status_label = QLabel("")
-        self._status_label.setStyleSheet("color: #888;")
+        self._status_label = QLabel("", styleSheet='color: #888;')
         sel_row.addWidget(self._status_label)
         layout.addLayout(sel_row)
 
@@ -149,26 +145,33 @@ class LlmBenchmarkDialog(QDialog):
 
         # 動作列
         act_row = QHBoxLayout()
-        self._start_btn = QPushButton("開始測試")
-        self._start_btn.clicked.connect(self._on_start)
-        self._apply_btn = QPushButton("套用最快")
-        self._apply_btn.setEnabled(False)
-        self._apply_btn.clicked.connect(self._on_apply_fastest)
-        close_btn = QPushButton("關閉")
-        close_btn.clicked.connect(self.reject)
+        self._start_btn = QPushButton("開始測試", clicked=self._on_start)
+        self._apply_btn = QPushButton("套用最快", enabled=False, clicked=self._on_apply_fastest)
+        close_btn = QPushButton("關閉", clicked=self.reject)
         act_row.addWidget(self._start_btn)
         act_row.addWidget(self._apply_btn)
         act_row.addStretch(1)
         act_row.addWidget(close_btn)
         layout.addLayout(act_row)
 
+    def _show_cost_hint(self) -> None:
+        count = len(self.selected_models)
+        limit = min(8, self._output_token_cap or 8)
+        self._cost_hint.setText(
+            f"已選 {count} 個模型（含隱藏項），每次最多輸出 {limit} tokens。\n"
+            f"每個模型測試一次，遇限流最多再試一次，共最多 {2 * count} 次請求，可能收費。"
+        )
+
     def _set_all(self, checked: bool) -> None:
         """全選／全不選 —— 只作用於目前可見（未被搜尋過濾隱藏）的項。"""
+        self._list.blockSignals(True)
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
         for i in range(self._list.count()):
             item = self._list.item(i)
             if not item.isHidden():
                 item.setCheckState(state)
+        self._list.blockSignals(False)
+        self._show_cost_hint()
 
     def _apply_filter(self, text: str) -> None:
         """依搜尋字串顯示／隱藏模型項（不改動勾選狀態）。"""
@@ -244,7 +247,7 @@ class LlmBenchmarkDialog(QDialog):
                 model=model,
                 enabled=True,
             )
-            client = LLMClient(provider, timeout=_PER_MODEL_TIMEOUT)
+            client = LLMClient(provider, timeout=_PER_MODEL_TIMEOUT, output_token_cap=self._output_token_cap)
             return client.test_connection(timeout=_PER_MODEL_TIMEOUT)
         except Exception as err:  # noqa: BLE001 — 任何失敗都回報 UI
             return False, f"測試異常：{err}", 0.0

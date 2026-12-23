@@ -168,9 +168,7 @@ class TestAsrProcessLoadDetection:
     def test_load_error_raises_with_original_message(self) -> None:
         from core.asr_process import ASRProcess, ASRResponse
 
-        proc = object.__new__(ASRProcess)
-        proc._model_dir = "fake"
-        proc._model_info = None
+        proc = ASRProcess("fake")
 
         fake_process = mock.MagicMock()
         fake_process.is_alive.return_value = True  # 關鍵：子進程還活著
@@ -197,9 +195,7 @@ class TestAsrProcessLoadDetection:
     def test_load_ok_sentinel_accepted(self) -> None:
         from core.asr_process import ASRProcess, ASRResponse
 
-        proc = object.__new__(ASRProcess)
-        proc._model_dir = "fake"
-        proc._model_info = None
+        proc = ASRProcess("fake")
 
         fake_process = mock.MagicMock()
         fake_process.is_alive.return_value = True
@@ -222,9 +218,7 @@ class TestAsrProcessLoadDetection:
         """restart() 時 queue 裡的舊識別回應不得讓載入判定誤判為失敗。"""
         from core.asr_process import ASRProcess, ASRResponse
 
-        proc = object.__new__(ASRProcess)
-        proc._model_dir = "fake"
-        proc._model_info = None
+        proc = ASRProcess("fake")
         proc._process = None
 
         fake_process = mock.MagicMock()

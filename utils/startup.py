@@ -6,11 +6,12 @@ Windows 開機啟動註冊表管理
 
 from __future__ import annotations
 
+import shlex
 import sys
 import winreg
 from pathlib import Path
 
-from utils.paths import APP_ROOT, IS_PACKAGED
+from utils.paths import APP_EXE, APP_ROOT, IS_PACKAGED
 
 APP_NAME = "CCVoice"
 REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -19,7 +20,7 @@ REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 def _startup_argv() -> list[str]:
     """同 `_startup_command()`，但回傳未加引號嘅 argv（俾 subprocess 用）。"""
     if IS_PACKAGED:
-        return [str(Path(sys.executable).resolve())]
+        return [str(APP_EXE)]
     interpreter = Path(sys.executable).resolve()
     pythonw = interpreter.with_name("pythonw.exe")
     return [str(pythonw if pythonw.exists() else interpreter), str((APP_ROOT / "main.py").resolve())]
@@ -28,7 +29,7 @@ def _startup_argv() -> list[str]:
 def _startup_command() -> str:
     """組出寫入註冊表 Run 的完整啟動指令（已加引號，含必要參數）。
 
-    - 打包後：sys.executable 即 App 本體，直接使用。
+    - 打包後：用 APP_EXE（Nuitka 的 sys.executable 是不存在的 python.exe）。
     - 原始碼執行：需「直譯器 + main.py」，並優先用 pythonw.exe 避免開機彈出主控台黑窗。
 
     修復前只寫入 sys.executable，在原始碼模式下等同裸 python.exe（無腳本參數），
@@ -52,6 +53,20 @@ def is_startup_enabled() -> bool:
             return True
     except (FileNotFoundError, OSError):
         return False
+
+
+def repair_startup() -> None:
+    """啟動項指向的檔案已不存在時重寫（舊打包版會寫入不存在的 python.exe）。"""
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER, REG_PATH, 0, winreg.KEY_READ
+        ) as key:
+            command = str(winreg.QueryValueEx(key, APP_NAME)[0])
+        target = shlex.split(command, posix=False)[0].strip('"')
+        if not Path(target).exists():
+            set_startup(True)
+    except (OSError, ValueError, IndexError):
+        pass  # 沒有啟動項或無法讀取，不影響使用
 
 
 def set_startup(enable: bool) -> None:

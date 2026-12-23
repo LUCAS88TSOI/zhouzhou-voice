@@ -506,18 +506,24 @@ class OutputWriter:
 
     def __init__(
         self, tokens: List[str], timestamps: List[float],
+        *,
+        text: Optional[str] = None,
+        timed_lines: Optional[List[Tuple[float, float, str]]] = None,
     ) -> None:
         self._tokens = list(tokens)
         self._timestamps = list(timestamps)
+        self._text = text
 
         # 延遲計算
         self._words: Optional[List[Word]] = None
         self._lines: Optional[List[str]] = None
-        self._timed_lines: Optional[List[Tuple[float, float, str]]] = None
+        self._timed_lines = timed_lines
 
     @property
     def full_text(self) -> str:
         """完整的合併文字。"""
+        if self._text is not None:
+            return self._text
         return "".join(
             t.replace("@", "").replace("@@", "") for t in self._tokens
         )

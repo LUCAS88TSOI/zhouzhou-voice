@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any, Dict, Sequence
 
 from llm.processor import RoleConfig
@@ -34,64 +35,35 @@ _BUILTIN_PROMPTS: dict[str, str] = {
 
 
 def get_role(name: str) -> RoleConfig:
-    """根據名稱取得角色配置，找不到則回傳預設角色。
-
-    Parameters
-    ----------
-    name:
-        角色 ID（例如 ``"default"``、``"開發模式"``）。
-
-    Returns
-    -------
-    RoleConfig
-        對應的角色配置。若名稱不在 ``BUILTIN_ROLES`` 中，回傳 ``DEFAULT_ROLE``。
-    """
+    """取得內建角色，未知名稱使用預設角色。"""
     return BUILTIN_ROLES.get(name, DEFAULT_ROLE)
+
+
+def _builtin(role_id: str, overrides: Dict[str, str] | None) -> RoleConfig:
+    role = BUILTIN_ROLES[role_id]
+    if overrides and role_id in overrides:
+        return replace(role, system_prompt=overrides[role_id])
+    return role
+
+
+def _custom(entry: Dict[str, Any]) -> RoleConfig:
+    return RoleConfig(
+        name=entry.get("name", entry.get("id", "")), system_prompt=entry.get("system_prompt", ""),
+        output_mode=entry.get("output_mode", "typing"), enable_history=entry.get("enable_history", False),
+        enable_hotwords=entry.get("enable_hotwords", False),
+    )
 
 
 def get_all_roles(
     custom_roles: Sequence[Dict[str, Any]] | None = None,
     builtin_overrides: Dict[str, str] | None = None,
 ) -> list[tuple[str, RoleConfig, bool]]:
-    """取得所有角色（內建 + 用戶自訂）。
-
-    Parameters
-    ----------
-    custom_roles:
-        用戶自訂角色列表（來自 config）。
-    builtin_overrides:
-        用戶對內建角色提示詞的修改（role_id → 修改後的 prompt）。
-
-    Returns
-    -------
-    list of (role_id, RoleConfig, is_builtin)
-        排序：內建角色在前，自訂角色按順序在後。
-    """
-    result: list[tuple[str, RoleConfig, bool]] = []
-    overrides = builtin_overrides or {}
-
-    # 內建角色（套用用戶修改）
-    for role_id, role in BUILTIN_ROLES.items():
-        if role_id in overrides:
-            from dataclasses import replace
-            role = replace(role, system_prompt=overrides[role_id])
-        result.append((role_id, role, True))
-
-    # 用戶自訂角色
-    if custom_roles:
-        for entry in custom_roles:
-            role_id = entry.get("id", "")
-            if not role_id or role_id in BUILTIN_ROLES:
-                continue  # 跳過無 ID 或與內建衝突的
-            role = RoleConfig(
-                name=entry.get("name", role_id),
-                system_prompt=entry.get("system_prompt", ""),
-                output_mode=entry.get("output_mode", "typing"),
-                enable_history=entry.get("enable_history", False),
-                enable_hotwords=entry.get("enable_hotwords", False),
-            )
-            result.append((role_id, role, False))
-
+    """先列內建，再按設定順序列出自訂角色，略過與內建同名的項目。"""
+    result = [(key, _builtin(key, builtin_overrides), True) for key in BUILTIN_ROLES]
+    for entry in custom_roles or ():
+        key = entry.get("id")
+        if key and key not in BUILTIN_ROLES:
+            result.append((key, _custom(entry), False))
     return result
 
 
@@ -100,47 +72,10 @@ def resolve_role(
     custom_roles: Sequence[Dict[str, Any]] | None = None,
     builtin_overrides: Dict[str, str] | None = None,
 ) -> RoleConfig:
-    """根據 role_id 解析角色，先查內建再查自訂。
-
-    內建角色會套用 builtin_overrides 中的提示詞修改。
-
-    Parameters
-    ----------
-    role_id:
-        角色 ID。
-    custom_roles:
-        用戶自訂角色列表（來自 config）。
-    builtin_overrides:
-        用戶對內建角色提示詞的修改。
-
-    Returns
-    -------
-    RoleConfig
-    """
-    overrides = builtin_overrides or {}
-
-    # 內建（套用用戶修改）
+    """實際請求與介面使用相同的角色解析，找不到時回傳原始預設角色。"""
     if role_id in BUILTIN_ROLES:
-        role = BUILTIN_ROLES[role_id]
-        if role_id in overrides:
-            from dataclasses import replace
-            role = replace(role, system_prompt=overrides[role_id])
-        return role
-
-    # 自訂
-    if custom_roles:
-        for entry in custom_roles:
-            if entry.get("id") == role_id:
-                return RoleConfig(
-                    name=entry.get("name", role_id),
-                    system_prompt=entry.get("system_prompt", ""),
-                    output_mode=entry.get("output_mode", "typing"),
-                    enable_history=entry.get("enable_history", False),
-                    enable_hotwords=entry.get("enable_hotwords", False),
-                )
-
-    # fallback
-    return DEFAULT_ROLE
+        return _builtin(role_id, builtin_overrides)
+    return next((_custom(entry) for entry in custom_roles or () if entry.get("id") == role_id), DEFAULT_ROLE)
 
 
 def get_builtin_prompt(role_id: str) -> str:

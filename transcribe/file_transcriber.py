@@ -565,35 +565,6 @@ def _build_context_prefix(
     return "\n".join(lines) + "\n"
 
 
-class _CancellationDeadline:
-    """保留 PolishDeadline 介面，同時加入外部取消檢查。"""
-
-    def __init__(self, deadline: PolishDeadline, should_cancel: Callable[[], bool]) -> None:
-        self._deadline = deadline
-        self._should_cancel = should_cancel
-
-    def __call__(self) -> bool:
-        return self._should_cancel() or self._deadline()
-
-    def notify_progress(self) -> None:
-        self._deadline.notify_progress()
-
-    @property
-    def reason(self) -> str:
-        return self._deadline.reason
-
-    @property
-    def stall_seconds(self) -> float:
-        return self._deadline.stall_seconds
-
-    @property
-    def total_seconds(self) -> float:
-        return self._deadline.total_seconds
-
-    def describe(self) -> str:
-        return self._deadline.describe()
-
-
 def polish_transcription_with_context(
     chunks: List[str],
     llm_processor,
@@ -661,20 +632,14 @@ def polish_transcription_with_context(
         )
 
         # 每段各自計時：共用全域截止時間會令後面段被前面段耗時誤殺
+        timed = request_timeout is not None and request_timeout > 0
+        stall = max(0.0, stall_timeout or 0.0) if timed else 0.0
+        read_timeout = max(stall, _MIN_READ_TIMEOUT) if timed else request_timeout
         should_stop = None
-        read_timeout = request_timeout
-        if request_timeout and request_timeout > 0:
-            stall = stall_timeout if stall_timeout and stall_timeout > 0 else 0.0
+        if timed or should_cancel is not None:
             should_stop = PolishDeadline(
-                stall_seconds=stall, total_seconds=request_timeout,
+                stall, request_timeout if timed else 0.0, cancel=should_cancel, cancel_first=True,
             )
-            if should_cancel is not None:
-                should_stop = _CancellationDeadline(should_stop, should_cancel)
-            # read timeout 只兜「socket 真係死咗」，唔可以攞總預算做 socket
-            # 死線 —— 首字延遲長過預算就必定失敗（見 llm/deadline.py）。
-            read_timeout = max(stall, _MIN_READ_TIMEOUT)
-        elif should_cancel is not None:
-            should_stop = _CancellationDeadline(PolishDeadline(0.0, 0.0), should_cancel)
 
         try:
             result = llm_processor.process(
@@ -736,6 +701,7 @@ class FileTranscriber:
         asr_process: 已啟動的 ASRProcess 實例
         seg_duration: 分段時長（秒），預設 60
         seg_overlap: 重疊時長（秒），預設 4
+        chunk_timestamps: 轉錄服務只提供文字時，以音訊段落嘅起訖時間輸出
     """
 
     def __init__(
@@ -743,10 +709,13 @@ class FileTranscriber:
         asr_process,
         seg_duration: float = DEFAULT_SEG_DURATION,
         seg_overlap: float = DEFAULT_SEG_OVERLAP,
+        *,
+        chunk_timestamps: bool = False,
     ) -> None:
         self._asr = asr_process
         self._seg_duration = seg_duration
         self._seg_overlap = seg_overlap
+        self._chunk_timestamps = chunk_timestamps
         self._cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -873,9 +842,19 @@ class FileTranscriber:
             if on_progress:
                 on_progress(0.9, "合併結果...")
 
-            merged_text, merged_tokens, merged_timestamps = merge_segment_tokens(
-                segment_results, self._seg_overlap,
-            )
+            timed_lines = None
+            if self._chunk_timestamps:
+                merged_tokens = [segment.text for segment in segment_results]
+                merged_text = "\n".join(merged_tokens)
+                merged_timestamps = [segment.offset for segment in segment_results]
+                timed_lines = [
+                    (segment.offset, segment.offset + segment.duration, " ".join(segment.text.splitlines()))
+                    for segment in segment_results
+                ]
+            else:
+                merged_text, merged_tokens, merged_timestamps = merge_segment_tokens(
+                    segment_results, self._seg_overlap,
+                )
 
             if self.is_cancelled:
                 logger.info("轉錄在合併結果期間取消")
@@ -903,7 +882,11 @@ class FileTranscriber:
                 on_progress(0.95, "保存文件...")
 
             from transcribe.srt_writer import OutputWriter
-            writer = OutputWriter(merged_tokens, merged_timestamps)
+            writer = OutputWriter(
+                merged_tokens, merged_timestamps,
+                text=merged_text if timed_lines is not None else None,
+                timed_lines=timed_lines,
+            )
 
             base_path = file_path.with_suffix("")
             saved_paths: list[Path] = []
@@ -1110,6 +1093,8 @@ class FileTranscriber:
                 )
 
                 if response.error:
+                    if self._chunk_timestamps:
+                        raise RuntimeError(response.error)
                     logger.warning(
                         "段 %d 識別錯誤: %s", idx + 1, response.error,
                     )
@@ -1133,8 +1118,12 @@ class FileTranscriber:
                 logger.info("文件轉錄已取消：停止等待 ASR 分段結果")
                 break
             except TimeoutError:
+                if self._chunk_timestamps:
+                    raise
                 logger.warning("段 %d 識別超時", idx + 1)
             except Exception as err:
+                if self._chunk_timestamps:
+                    raise
                 logger.error(
                     "段 %d 識別異常: %s", idx + 1, err, exc_info=True,
                 )

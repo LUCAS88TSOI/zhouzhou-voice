@@ -35,20 +35,24 @@ class PolishDeadline:
     否則同一個串流可以「死而復活」，中止流程做到一半又繼續。
     """
 
-    __slots__ = ("_stall", "_total", "_clock", "_started", "_last", "_reason")
+    __slots__ = ("_stall", "_total", "_clock", "_started", "_last", "_reason", "_cancel", "_cancel_first")
 
     def __init__(
         self,
         stall_seconds: float,
         total_seconds: float,
         clock: Callable[[], float] = time.monotonic,
+        *,
+        cancel: Callable[[], bool] | None = None,
+        cancel_first: bool = False,
     ) -> None:
+        self._cancel = cancel
+        self._cancel_first = cancel_first
         self._clock = clock
         self._stall = max(0.0, float(stall_seconds))
         self._total = max(0.0, float(total_seconds))
         now = clock()
-        self._started = now
-        self._last = now
+        self._started = self._last = now
         self._reason = ""
 
     # ─── 進度通知 ────────────────────────────────────────
@@ -62,6 +66,14 @@ class PolishDeadline:
     # ─── 逾時判斷 ────────────────────────────────────────
 
     def __call__(self) -> bool:
+        # 檔案轉錄先檢查取消，互動潤色則保留已經發生的逾時原因。
+        if self._cancel is None:
+            return self._expired()
+        if self._cancel_first:
+            return self._cancel() or self._expired()
+        return self._expired() or self._cancel()
+
+    def _expired(self) -> bool:
         if self._reason:
             return True
         now = self._clock()

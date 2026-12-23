@@ -18,7 +18,7 @@ import os
 import shutil
 import tempfile
 import time
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -77,7 +77,7 @@ def parse_extra_params(text: str) -> dict:
 # ─── 服務商參數支援矩陣（容錯重試用）────────────────────────
 
 PROVIDER_PARAM_SUPPORT: Dict[str, frozenset] = {
-    "openai":      frozenset({"temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty", "reasoning_effort"}),
+    "openai":      frozenset({"temperature", "max_completion_tokens", "top_p", "frequency_penalty", "presence_penalty", "reasoning_effort"}),
     "deepseek":    frozenset({"temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty"}),
     "anthropic":   frozenset({"temperature", "max_tokens", "top_p"}),
     "google":      frozenset({"temperature", "max_tokens", "top_p"}),
@@ -86,81 +86,27 @@ PROVIDER_PARAM_SUPPORT: Dict[str, frozenset] = {
     "moonshot":    frozenset({"temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty"}),
     "siliconflow": frozenset({"temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty", "enable_thinking", "thinking_budget"}),
     "groq":        frozenset({"temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty"}),
+    "openrouter":  frozenset({"temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty", "reasoning_effort"}),
     "custom":      frozenset({"temperature", "max_tokens", "top_p", "frequency_penalty", "presence_penalty", "do_sample"}),
 }
 
 
+def _provider(name: str, url: str, model: str) -> dict[str, Any]:
+    return {"name": name, "api_url": url, "api_key": "", "model": model, "enabled": True}
+
+
 DEFAULT_PROVIDERS: Dict[str, Dict[str, Any]] = {
-    "openai": {
-        "name": "OpenAI",
-        "api_url": "https://api.openai.com/v1",
-        "api_key": "",
-        "model": "gpt-4o-mini",
-        "enabled": True,
-    },
-    "deepseek": {
-        "name": "DeepSeek",
-        "api_url": "https://api.deepseek.com",
-        "api_key": "",
-        "model": "deepseek-chat",
-        "enabled": True,
-    },
-    "anthropic": {
-        "name": "Anthropic",
-        "api_url": "https://api.anthropic.com/v1",
-        "api_key": "",
-        "model": "claude-3-haiku-20240307",
-        "enabled": True,
-    },
-    "google": {
-        "name": "Google",
-        "api_url": "https://generativelanguage.googleapis.com/v1beta",
-        "api_key": "",
-        "model": "gemini-1.5-flash",
-        "enabled": True,
-    },
-    "zhipu": {
-        "name": "智譜",
-        "api_url": "https://open.bigmodel.cn/api/paas/v4",
-        "api_key": "",
-        "model": "glm-4-flash-250414",
-        "enabled": True,
-    },
-    "bigmodel": {
-        "name": "BigModel",
-        "api_url": "https://open.bigmodel.cn/api/paas/v4",
-        "api_key": "",
-        "model": "glm-4-flash-250414",
-        "enabled": True,
-    },
-    "moonshot": {
-        "name": "月之暗面",
-        "api_url": "https://api.moonshot.cn/v1",
-        "api_key": "",
-        "model": "moonshot-v1-8k",
-        "enabled": True,
-    },
-    "siliconflow": {
-        "name": "SiliconFlow",
-        "api_url": "https://api.siliconflow.cn/v1",
-        "api_key": "",
-        "model": "deepseek-ai/DeepSeek-V2.5",
-        "enabled": True,
-    },
-    "groq": {
-        "name": "Groq",
-        "api_url": "https://api.groq.com/openai/v1",
-        "api_key": "",
-        "model": "llama-3.1-8b-instant",
-        "enabled": True,
-    },
-    "custom": {
-        "name": "自定義",
-        "api_url": "",
-        "api_key": "",
-        "model": "",
-        "enabled": True,  # 預設啟用，填寫 API Key 後即可使用
-    },
+    "openai": _provider("OpenAI", "https://api.openai.com/v1", "gpt-6-luna"),
+    "deepseek": _provider("DeepSeek", "https://api.deepseek.com", "deepseek-chat"),
+    "anthropic": _provider("Anthropic", "https://api.anthropic.com/v1", "claude-3-haiku-20240307"),
+    "google": _provider("Google", "https://generativelanguage.googleapis.com/v1beta", "gemini-1.5-flash"),
+    "zhipu": _provider("智譜", "https://open.bigmodel.cn/api/paas/v4", "glm-4-flash-250414"),
+    "bigmodel": _provider("BigModel", "https://open.bigmodel.cn/api/paas/v4", "glm-4-flash-250414"),
+    "moonshot": _provider("月之暗面", "https://api.moonshot.cn/v1", "moonshot-v1-8k"),
+    "siliconflow": _provider("SiliconFlow", "https://api.siliconflow.cn/v1", "deepseek-ai/DeepSeek-V2.5"),
+    "groq": _provider("Groq", "https://api.groq.com/openai/v1", "llama-3.1-8b-instant"),
+    "openrouter": _provider("OpenRouter", "https://openrouter.ai/api/v1", "openai/gpt-4o-mini"),
+    "custom": _provider("自定義（OpenAI 兼容）", "", ""),
 }
 
 
@@ -187,10 +133,70 @@ class ShortcutConfig:
 
 
 @dataclass(frozen=True)
+class QwenASRConfig:
+    """Qwen3-ASR 解碼同前文選項。"""
+
+    cpu_threads: int = 6
+    segment_seconds: int = 30
+    max_new_tokens: int = 512
+    max_total_len: int = 1024
+    temperature: float = 0.000001
+    top_p: float = 0.8
+    use_input_context: bool = False
+
+    def __post_init__(self) -> None:
+        total = min(4096, _safe_int(self.max_total_len, 1024, 512))
+        object.__setattr__(self, "cpu_threads", min(64, _safe_int(self.cpu_threads, 6)))
+        object.__setattr__(self, "segment_seconds", min(30, _safe_int(self.segment_seconds, 30)))
+        object.__setattr__(self, "max_total_len", total)
+        object.__setattr__(self, "max_new_tokens", min(total, _safe_int(self.max_new_tokens, 512)))
+        object.__setattr__(self, "temperature", min(2.0, _safe_float(self.temperature, 0.000001)))
+        object.__setattr__(self, "top_p", min(1.0, _safe_float(self.top_p, 0.8, 0.01)))
+        object.__setattr__(self, "use_input_context", self.use_input_context is True)
+
+    def engine_options(self) -> dict[str, int | float]:
+        return {
+            "num_threads": self.cpu_threads,
+            "max_new_tokens": self.max_new_tokens,
+            "max_total_len": self.max_total_len,
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+        }
+
+
+OPENROUTER_ASR_DEFAULT_MODEL = "qwen/qwen3-asr-1.7b"
+
+
+@dataclass(frozen=True)
+class OpenRouterASRConfig:
+    """OpenRouter 語音轉文字設定。"""
+
+    model: str = OPENROUTER_ASR_DEFAULT_MODEL
+    api_key: str = field(default="", repr=False)
+
+    def __post_init__(self) -> None:
+        model = self.model.strip() if isinstance(self.model, str) else ""
+        api_key = self.api_key.strip() if isinstance(self.api_key, str) else ""
+        object.__setattr__(self, "model", model or OPENROUTER_ASR_DEFAULT_MODEL)
+        object.__setattr__(self, "api_key", api_key)
+
+
+@dataclass(frozen=True)
 class ASRConfig:
     """語音識別配置"""
     model: str = "nemo-parakeet-tdt-0.6b-v2-int8"
     language: str = "auto"
+    qwen: QwenASRConfig = field(default_factory=QwenASRConfig)
+    provider: str = "local"
+    openrouter: OpenRouterASRConfig = field(default_factory=OpenRouterASRConfig)
+
+    def __post_init__(self) -> None:
+        if self.provider != "openrouter":
+            object.__setattr__(self, "provider", "local")
+
+    @property
+    def desktop_model(self) -> str:
+        return self.openrouter.model if self.provider == "openrouter" else self.model
 
 
 @dataclass(frozen=True)
@@ -241,47 +247,32 @@ class LLMConfig:
     repolish_thinking_depth: str = ""
     repolish_extra_params_json: str = ""
 
+    output_token_cap: int = 0  # 每次文字生成硬上限，0 保留長稿自動擴展
+
     def __post_init__(self) -> None:
-        # frozen=True 下必須用 object.__setattr__ 繞過 setattr 限制
-        # 只做下限防禦（壞值/非數字/inf fallback 到 4，clamp 到 1），不做上限 clamp（用戶要求「無上限」）
-        chars = _safe_int(self.min_polish_chars, 4, 1)
-        object.__setattr__(self, "min_polish_chars", chars)
-        # polish_timeout 由 %APPDATA% 的 JSON 原樣載入，可能係 null／字串／inf。
-        # 呢個值之後會參與乘法運算，壞值會令每一次潤色都拋 TypeError（功能全滅）。
-        object.__setattr__(
-            self, "polish_timeout", _safe_float(self.polish_timeout, 10.0, 0.0),
-        )
-        # thinking_depth / extra_params_json 由手改 config.json 載入，可能係
-        # 物件／陣列／null。下游做 `.strip()`/`.lower()`，非字串會炸 LLM init。
-        valid_thinking = {"", "auto", "off", "low", "medium", "high"}
-        if not isinstance(self.thinking_depth, str) or self.thinking_depth not in valid_thinking:
-            object.__setattr__(self, "thinking_depth", "")
-        if not isinstance(self.extra_params_json, str):
-            object.__setattr__(self, "extra_params_json", "")
-        if (
-            not isinstance(self.repolish_thinking_depth, str)
-            or self.repolish_thinking_depth not in valid_thinking
-        ):
-            object.__setattr__(self, "repolish_thinking_depth", "")
-        if not isinstance(self.repolish_extra_params_json, str):
-            object.__setattr__(self, "repolish_extra_params_json", "")
-        # repolish_* 數值欄位：同主欄位一樣做下限防禦，壞值/非數字 fallback
-        # 到預設，免得手改 config.json 塞進壞值後流入 API payload 撞 400。
-        for name, default, minimum in (
-            ("repolish_temperature", 0.3, 0.0),
-            ("repolish_top_p", 1.0, 0.0),
-            ("repolish_frequency_penalty", 0.0, -2.0),
-            ("repolish_presence_penalty", 0.0, -2.0),
-        ):
-            object.__setattr__(
-                self, name, _safe_float(getattr(self, name), default, minimum),
-            )
-        object.__setattr__(
-            self, "repolish_max_tokens",
-            _safe_int(self.repolish_max_tokens, 1024, 128),
-        )
-        if not isinstance(self.repolish_do_sample, bool):
-            object.__setattr__(self, "repolish_do_sample", True)
+        def set_value(name, value):
+            object.__setattr__(self, name, value)
+
+        set_value("min_polish_chars", _safe_int(self.min_polish_chars, 4))
+        set_value("polish_timeout", _safe_float(self.polish_timeout, 10.0))
+        set_value("allow_provider_failover", self.allow_provider_failover is True)
+        set_value("output_token_cap", min(32768, _safe_int(self.output_token_cap, 0, 0)))
+        for prefix in ("", "repolish_"):
+            for name, default, minimum in (
+                ("temperature", 0.3, 0.0), ("top_p", 1.0, 0.0),
+                ("frequency_penalty", 0.0, -2.0), ("presence_penalty", 0.0, -2.0),
+            ):
+                key = prefix + name
+                set_value(key, _safe_float(getattr(self, key), default, minimum))
+            key = prefix + "max_tokens"
+            set_value(key, _safe_int(getattr(self, key), 1024, 128 if prefix else 1))
+            for name, default in (("do_sample", True), ("extra_params_json", "")):
+                key = prefix + name
+                if not isinstance(getattr(self, key), type(default)):
+                    set_value(key, default)
+            key = prefix + "thinking_depth"
+            if getattr(self, key) not in ("", "auto", "off", "low", "medium", "high"):
+                set_value(key, "")
 
 
 @dataclass(frozen=True)
@@ -307,6 +298,10 @@ class OutputConfig:
     # 標點移除模式：off=不移除 / trailing=只移除末尾 / all=移除全文所有 trash_punc 字元
     # 預設 trailing 以相容舊 config（舊版只做末尾移除）
     punc_strip_mode: str = "trailing"
+    restore_clip_delay: float = 1.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "restore_clip_delay", min(5.0, _safe_float(self.restore_clip_delay, 1.0, 0.5)))
 
 
 @dataclass(frozen=True)
@@ -382,12 +377,22 @@ class HistoryConfig:
 
 @dataclass(frozen=True)
 class ServerConfig:
-    """伺服器模式：只開本機 OpenAI 兼容 ASR 接口（俾 Spokenly 等調用）"""
+    """本機 OpenAI 兼容 ASR 接口（俾 Spokenly 等調用）。
+
+    enabled：開接口；lite：同時停用錄音／快捷鍵／LLM，只做接口（省資源）。
+    """
     enabled: bool = False
     port: int = 18765
+    lite: bool = False
+
+    @property
+    def is_lite(self) -> bool:
+        """真正行精簡模式（lite 只喺接口開咗先有意義）。"""
+        return self.enabled and self.lite
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "enabled", bool(self.enabled))
+        object.__setattr__(self, "lite", bool(self.lite))
         port = _safe_int(self.port, 18765, 0)
         object.__setattr__(self, "port", port if 1024 <= port <= 65535 else 18765)
 
@@ -440,56 +445,27 @@ def _pick_fields(cls: type, data: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
 
 
+def _config_section(cls: type, raw: Any):
+    """沿用 dataclass 定義的子設定與預設值，只處理已知欄位。"""
+    values = _pick_fields(cls, raw)
+    for item in fields(cls):
+        factory = item.default_factory
+        if item.name in values and is_dataclass(factory):
+            values[item.name] = _config_section(factory, values[item.name])
+    if cls is LLMConfig and "providers" in values:
+        overrides = values.pop("providers")
+        if isinstance(overrides, dict):
+            values["providers"] = _deep_merge({k: v.copy() for k, v in DEFAULT_PROVIDERS.items()}, overrides)
+    return cls(**values)
+
+
 def _dict_to_config(data: Dict[str, Any]) -> AppConfig:
-    """
-    將 JSON 字典轉換為 AppConfig。
-    安全解析：忽略未知欄位，缺失欄位用預設值。
-    """
-    def _safe_section(key: str) -> Dict[str, Any]:
-        """取得區段資料，非 dict 型別退回空 dict。"""
-        val = data.get(key, {})
-        return val if isinstance(val, dict) else {}
-
-    shortcut_data = _safe_section("shortcut")
-    asr_data = _safe_section("asr")
-    llm_data = _safe_section("llm")
-    hotword_data = _safe_section("hotword")
-    output_data = _safe_section("output")
-    file_data = _safe_section("file")
-    ui_data = _safe_section("ui")
-    history_data = _safe_section("history")
-    audio_data = _safe_section("audio")
-    server_data = _safe_section("server")
-
-    # LLM providers: 先用預設值，再覆蓋用戶設定
-    user_providers = llm_data.get("providers", {})
-    if not isinstance(user_providers, dict):
-        user_providers = {}
-    merged_providers = _deep_merge(
-        {k: dict(v) for k, v in DEFAULT_PROVIDERS.items()},
-        user_providers,
-    )
-
-    # 過濾 LLM 欄位（providers 單獨處理）
-    llm_fields = {
-        k: v for k, v in llm_data.items()
-        if k in LLMConfig.__dataclass_fields__ and k != "providers"
+    sections = {
+        item.name: _config_section(item.default_factory, data[item.name])
+        for item in fields(AppConfig)
+        if item.name in data and is_dataclass(item.default_factory)
     }
-
-    return AppConfig(
-        version=APP_VERSION,
-        setup_complete=data.get("setup_complete", False),
-        shortcut=ShortcutConfig(**_pick_fields(ShortcutConfig, shortcut_data)),
-        asr=ASRConfig(**_pick_fields(ASRConfig, asr_data)),
-        llm=LLMConfig(**llm_fields, providers=merged_providers),
-        hotword=HotwordConfig(**_pick_fields(HotwordConfig, hotword_data)),
-        output=OutputConfig(**_pick_fields(OutputConfig, output_data)),
-        file=FileConfig(**_pick_fields(FileConfig, file_data)),
-        ui=UIConfig(**_pick_fields(UIConfig, ui_data)),
-        history=HistoryConfig(**_pick_fields(HistoryConfig, history_data)),
-        audio=AudioConfig(**_pick_fields(AudioConfig, audio_data)),
-        server=ServerConfig(**_pick_fields(ServerConfig, server_data)),
-    )
+    return AppConfig(setup_complete=data.get("setup_complete", False), **sections)
 
 
 def _config_to_dict(config: AppConfig) -> Dict[str, Any]:

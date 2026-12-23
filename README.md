@@ -13,6 +13,7 @@ A small indicator shows that it is recording:
 - Recognizes Cantonese, Mandarin, English, Japanese and Korean
 - Custom hotwords for names and technical terms
 - Optional LLM polishing through an OpenAI-compatible API. When it is on, the recognized text is sent to the provider you set.
+- Optional cloud speech recognition through OpenRouter. It is off by default. When it is on, your audio is uploaded.
 - Transcribes audio and video files to SRT, TXT or JSON
 
 ---
@@ -21,7 +22,7 @@ Windows 語音輸入工具。按住 CapsLock 說話，鬆開即輸入文字，�
 
 ## 功能特色
 
-- **本機識別**：語音識別不需要網路
+- **本機識別**：預設在本機識別，不需要網路。可選 OpenRouter 雲端識別，開啟後音訊會上傳
 - **多語言**：支援廣東話、普通話、英文、日文、韓文，可中英夾雜
 - **自訂熱詞**：加入人名和專有名詞，提升識別準確率
 - **LLM 潤色**（可選）：把口語改成書面語。開啟後，識別出的文字會傳送到你設定的服務商

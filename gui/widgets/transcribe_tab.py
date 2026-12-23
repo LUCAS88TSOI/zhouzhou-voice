@@ -55,8 +55,7 @@ class _DropZone(QFrame):
 
         layout = QVBoxLayout(self)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        label = QLabel("拖放或點擊選擇音視頻文件")
-        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        label = QLabel("拖放或點擊選擇音視頻文件", alignment=Qt.AlignmentFlag.AlignCenter)
         label.setStyleSheet("border: none; color: #888; font-size: 14px;")
         layout.addWidget(label)
 
@@ -107,8 +106,7 @@ class TranscribeTab(QWidget):
         self.load_config(config)
 
     def _build_ui(self) -> None:
-        layout = QVBoxLayout(self)
-        layout.setSpacing(8)
+        layout = QVBoxLayout(self, spacing=8)
 
         # ── 拖放區 ──
         self._drop_zone = _DropZone(self)
@@ -118,18 +116,9 @@ class TranscribeTab(QWidget):
         # ── 文件列表 ──
         self._table = QTableWidget(0, 4)
         self._table.setHorizontalHeaderLabels(["文件名", "大小", "狀態", ""])
-        self._table.horizontalHeader().setSectionResizeMode(
-            self._COL_NAME, QHeaderView.ResizeMode.Stretch,
-        )
-        self._table.horizontalHeader().setSectionResizeMode(
-            self._COL_SIZE, QHeaderView.ResizeMode.ResizeToContents,
-        )
-        self._table.horizontalHeader().setSectionResizeMode(
-            self._COL_STATUS, QHeaderView.ResizeMode.ResizeToContents,
-        )
-        self._table.horizontalHeader().setSectionResizeMode(
-            self._COL_REMOVE, QHeaderView.ResizeMode.ResizeToContents,
-        )
+        header = self._table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(self._COL_NAME, QHeaderView.ResizeMode.Stretch)
         self._table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
         self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self._table.verticalHeader().setVisible(False)
@@ -158,8 +147,7 @@ class TranscribeTab(QWidget):
         btn_row = QHBoxLayout()
         btn_row.addStretch()
 
-        self._clear_btn = QPushButton("清空列表")
-        self._clear_btn.clicked.connect(self._clear_files)
+        self._clear_btn = QPushButton("清空列表", clicked=self._clear_files)
         btn_row.addWidget(self._clear_btn)
 
         self._start_btn = QPushButton("開始轉錄")

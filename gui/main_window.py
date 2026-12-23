@@ -19,8 +19,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
-from PySide6.QtCore import Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QFont, QIcon
+from PySide6.QtCore import QSettings, QSize, Qt, QTimer, Signal, Slot
+from PySide6.QtGui import QCloseEvent, QDragEnterEvent, QDropEvent, QFont, QIcon, QResizeEvent
 from PySide6.QtWidgets import (
     QFileDialog,
     QHBoxLayout,
@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui.tray_icon import VoiceTrayIcon
+from gui.widgets.unsaved import ask_unsaved
 from utils.config import merge_live_indicator_position
 from utils.logger import get_logger
 
@@ -46,7 +47,7 @@ if TYPE_CHECKING:
 logger = get_logger("main_window")
 
 # 圖標路徑（統一路徑解析）
-from utils.paths import APP_VERSION, ICON_PATH as _ICON_PATH
+from utils.paths import APP_DATA_DIR, APP_VERSION, ICON_PATH as _ICON_PATH
 
 # 顯示結果的最大行數（超過時裁剪舊內容）
 _MAX_RESULT_LINES = 20
@@ -141,6 +142,8 @@ class MainWindow(QMainWindow):
         self._current_status: str = STATUS_READY
 
         self._version = APP_VERSION
+        self._window_settings = QSettings(str(APP_DATA_DIR / "window.ini"), QSettings.Format.IniFormat)
+        self._save_size_timer = QTimer(self, singleShot=True, interval=350, timeout=self._save_window_size)
 
         # 建構 UI
         self._setup_window()
@@ -157,9 +160,7 @@ class MainWindow(QMainWindow):
         # 單例重用：舊實作每次「完成」都 new 一個 QTimer(self)，Python 端置 None
         # 後 C++ 物件仍掛在 MainWindow 下，托盤常駐一日會累積幾百個 QObject。
         # timeout 接 MainWindow 的 slot 而非 widget 的方法，浮窗重建亦不會失效。
-        self._indicator_hide_timer = QTimer(self)
-        self._indicator_hide_timer.setSingleShot(True)
-        self._indicator_hide_timer.timeout.connect(self._hide_recording_indicator)
+        self._indicator_hide_timer = QTimer(self, singleShot=True, timeout=self._hide_recording_indicator)
         # 進度條批次結束後的單一可取消隱藏定時器
         # （先前 QTimer.singleShot 不可取消，會在下一個檔案還在跑時誤藏）
         self._progress_hide_timer: Optional[QTimer] = None
@@ -196,6 +197,11 @@ class MainWindow(QMainWindow):
         """外部通知新錄音已儲存，刷新歷史頁籤。"""
         if self._settings_panel is not None:
             self._settings_panel.refresh_history()
+
+    @Slot(int, str, bool)
+    def finish_history_reprocess(self, record_id: int, message: str, changed: bool) -> None:
+        if self._settings_panel is not None:
+            self._settings_panel._tab_history.finish_reprocess(record_id, message, changed)
 
     @Slot(str)
     def set_status(self, status: str) -> None:
@@ -436,6 +442,13 @@ class MainWindow(QMainWindow):
         self.raise_()
         self._navigate_to_settings()
 
+    @Slot()
+    def show_asr_settings_page(self) -> None:
+        """顯示設定頁並定位到語音識別分頁。"""
+        self.show_settings_page()
+        if self._settings_panel is not None:
+            self._settings_panel.show_asr_tab()
+
     def _navigate_to_settings(self) -> None:
         """切換到設定頁。錄音/識別/LLM 進行中時拒絕。"""
         if self._current_status in _BUSY_STATUSES:
@@ -466,23 +479,7 @@ class MainWindow(QMainWindow):
 
     def _ask_unsaved_settings(self) -> str:
         """問用戶未儲存的設定要怎麼處理，回傳 save / discard / cancel。"""
-        box = QMessageBox(self)
-        box.setWindowTitle("尚未儲存")
-        box.setIcon(QMessageBox.Icon.Warning)
-        box.setText("設定有未儲存的變更。")
-        box.setInformativeText("離開會回復成上次儲存的內容。")
-        save_btn = box.addButton("儲存並離開", QMessageBox.ButtonRole.AcceptRole)
-        discard_btn = box.addButton("放棄修改", QMessageBox.ButtonRole.DestructiveRole)
-        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
-        box.setDefaultButton(save_btn)
-        box.exec()
-
-        clicked = box.clickedButton()
-        if clicked is save_btn:
-            return "save"
-        if clicked is discard_btn:
-            return "discard"
-        return "cancel"
+        return ask_unsaved(self, "設定有未儲存的變更。", "離開會回復成上次儲存的內容。", "儲存並離開")
 
     @Slot()
     def _on_settings_back(self) -> None:
@@ -530,8 +527,14 @@ class MainWindow(QMainWindow):
     def _setup_window(self) -> None:
         """設定視窗基本屬性：標題、大小、圖標、居中。"""
         self.setWindowTitle("CC語音")
-        self.resize(840, 780)
-        self.setMinimumSize(780, 720)
+        self.setMinimumSize(780, 560)
+        saved = self._window_settings.value("mainWindow/size", QSize(840, 780))
+        size = saved if isinstance(saved, QSize) and saved.isValid() else QSize(840, 780)
+        from PySide6.QtWidgets import QApplication
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            size = size.boundedTo(screen.availableGeometry().size())
+        self.resize(size)
 
         self._window_icon = self._load_window_icon()
         self.setWindowIcon(self._window_icon)
@@ -604,8 +607,7 @@ class MainWindow(QMainWindow):
         dot.setFixedWidth(20)
         self._status_dot = dot
 
-        label = QLabel(f"  {STATUS_READY}")
-        label.setStyleSheet("font-size: 13px; border: none; color: #333333;")
+        label = QLabel(f"  {STATUS_READY}", styleSheet='font-size: 13px; border: none; color: #333333;')
         font = QFont("Microsoft YaHei", 10)
         label.setFont(font)
         self._status_label = label
@@ -628,24 +630,14 @@ class MainWindow(QMainWindow):
             "  color: #333333;"
             "}"
         )
-        transcribe_btn = QToolButton()
-        transcribe_btn.setText("📄")
-        transcribe_btn.setToolTip("文件轉錄")
-        transcribe_btn.setFixedSize(30, 30)
-        transcribe_btn.setStyleSheet(_btn_style)
-        transcribe_btn.clicked.connect(self._navigate_to_transcribe)
-
-        # 齒輪按鈕
-        gear_btn = QToolButton()
-        gear_btn.setText("⚙")
-        gear_btn.setToolTip("設置")
-        gear_btn.setFixedSize(30, 30)
-        gear_btn.setStyleSheet(_btn_style)
-        gear_btn.clicked.connect(self._navigate_to_settings)
-
         top_bar.addWidget(status_container, stretch=1)
-        top_bar.addWidget(transcribe_btn)
-        top_bar.addWidget(gear_btn)
+        for symbol, hint, action in (
+            ("📄", "文件轉錄", self._navigate_to_transcribe), ("⚙", "設置", self._navigate_to_settings),
+        ):
+            button = QToolButton(text=symbol, toolTip=hint, styleSheet=_btn_style)
+            button.setFixedSize(30, 30)
+            button.clicked.connect(action)
+            top_bar.addWidget(button)
         layout.addLayout(top_bar)
 
         # ── 中央文字區域 ──────────────────────────
@@ -657,8 +649,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._progress_bar)
 
         # ── 底部版本標籤 ──────────────────────────
-        self._version_label = QLabel(f"v{self._version}")
-        self._version_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self._version_label = QLabel(f"v{self._version}", alignment=Qt.AlignmentFlag.AlignRight)
         self._version_label.setStyleSheet("color: #999999; font-size: 11px;")
         ver_font = QFont("Microsoft YaHei", 8)
         self._version_label.setFont(ver_font)
@@ -700,10 +691,7 @@ class MainWindow(QMainWindow):
         )
         back_btn.clicked.connect(self._on_settings_back)
 
-        settings_title = QLabel("設置")
-        settings_title.setStyleSheet(
-            "font-size: 14px; font-weight: bold; color: #333333;"
-        )
+        settings_title = QLabel("設置", styleSheet='font-size: 14px; font-weight: bold; color: #333333;')
         title_font = QFont("Microsoft YaHei", 11)
         settings_title.setFont(title_font)
 
@@ -736,8 +724,7 @@ class MainWindow(QMainWindow):
                 self._settings_panel.setStyleSheet(_SETTINGS_STYLESHEET)
             except Exception as err:
                 logger.error("無法建立 SettingsPanel: %s", err, exc_info=True)
-                placeholder = QLabel(f"設置面板初始化失敗：{err}")
-                placeholder.setWordWrap(True)
+                placeholder = QLabel(f"設置面板初始化失敗：{err}", wordWrap=True)
                 layout.addWidget(placeholder, stretch=1)
         else:
             # 獨立測試模式（無 controller）
@@ -773,8 +760,7 @@ class MainWindow(QMainWindow):
         """建構文件轉錄頁（TranscribeTab + 頂部返回按鈕）。"""
         from gui.widgets.transcribe_tab import TranscribeTab
 
-        page = QWidget()
-        page.setStyleSheet(_SETTINGS_STYLESHEET)
+        page = QWidget(styleSheet=_SETTINGS_STYLESHEET)
         layout = QVBoxLayout(page)
         layout.setContentsMargins(8, 6, 8, 8)
         layout.setSpacing(4)
@@ -799,8 +785,7 @@ class MainWindow(QMainWindow):
         )
         back_btn.clicked.connect(self._navigate_to_voice)
 
-        title = QLabel("文件轉錄")
-        title.setStyleSheet("font-size: 14px; font-weight: bold; color: #333333;")
+        title = QLabel("文件轉錄", styleSheet='font-size: 14px; font-weight: bold; color: #333333;')
         title.setFont(QFont("Microsoft YaHei", 11))
 
         top_bar.addWidget(back_btn)
@@ -830,9 +815,7 @@ class MainWindow(QMainWindow):
 
     def _create_text_area(self) -> QTextEdit:
         """建構中央識別結果文字區域（唯讀）。"""
-        text_area = QTextEdit()
-        text_area.setReadOnly(True)
-        text_area.setPlaceholderText("識別結果將顯示在這裡...")
+        text_area = QTextEdit(readOnly=True, placeholderText='識別結果將顯示在這裡...')
 
         font = QFont("Microsoft YaHei", 10)
         text_area.setFont(font)
@@ -924,9 +907,7 @@ class MainWindow(QMainWindow):
             self._tab_transcribe.set_busy(False)
         if self._progress_hide_timer is not None:
             self._progress_hide_timer.stop()
-        self._progress_hide_timer = QTimer(self)
-        self._progress_hide_timer.setSingleShot(True)
-        self._progress_hide_timer.timeout.connect(self._progress_bar.hide)
+        self._progress_hide_timer = QTimer(self, singleShot=True, timeout=self._progress_bar.hide)
         self._progress_hide_timer.start(3000)
 
     # ─── 文件選擇 ──────────────────────────────────────────
@@ -1035,6 +1016,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         """視窗關閉事件。非強制退出時隱藏到托盤而非真正關閉。"""
+        self._save_window_size()
         if self._force_quit:
             logger.info("視窗正在關閉（強制退出）")
             self._tray.hide()
@@ -1045,6 +1027,18 @@ class MainWindow(QMainWindow):
         self.hide()
         self._tray.show_message("CC語音", "已隱藏到系統托盤，雙擊圖標顯示")
         logger.debug("視窗隱藏到托盤（關閉按鈕）")
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if self.isVisible() and not self.isMinimized():
+            self._save_size_timer.start()
+
+    def _save_window_size(self) -> None:
+        self._save_size_timer.stop()
+        size = self.normalGeometry().size() if self.isMinimized() else self.size()
+        if size.isValid():
+            self._window_settings.setValue("mainWindow/size", size)
+            self._window_settings.sync()
 
     # ─── 內部工具 ──────────────────────────────────────────
 

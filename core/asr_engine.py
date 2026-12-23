@@ -20,9 +20,13 @@ from typing import TYPE_CHECKING, List, Optional
 
 import numpy as np
 
+from utils.logger import get_logger
+
 if TYPE_CHECKING:
     from core.model_catalog import ModelInfo
+    from utils.config import QwenASRConfig
 
+logger = get_logger("asr_engine")
 
 # sherpa-onnx Whisper 支援的語言代碼（ISO 639-1，來自 OpenAI Whisper）
 _WHISPER_LANGUAGES = frozenset({
@@ -71,9 +75,11 @@ class ASREngine:
         self,
         model_dir: str | Path,
         model_info: Optional[ModelInfo] = None,
+        qwen_config: QwenASRConfig | None = None,
     ) -> None:
         self._model_dir = Path(model_dir)
         self._model_info = model_info
+        self._qwen_config = qwen_config
         self._recognizer = None
 
     @property
@@ -105,10 +111,21 @@ class ASREngine:
         model_path = d / info.model_file
         tokens_path = d / info.tokens_file
 
-        self._check_file(model_path)
-        self._check_file(tokens_path)
+        for filename in info.required_files:
+            self._check_file(d / filename)
 
         match info.engine_type:
+            case "qwen3_asr":
+                from utils.config import QwenASRConfig
+
+                self._recognizer = sherpa_onnx.OfflineRecognizer.from_qwen3_asr(
+                    conv_frontend=str(d / info.frontend_file),
+                    encoder=str(model_path),
+                    decoder=str(d / info.decoder_file),
+                    tokenizer=str(d / info.tokenizer_dir),
+                    **(self._qwen_config or QwenASRConfig()).engine_options(),
+                )
+
             case "sense_voice":
                 lang = info.language if info.language else "auto"
                 use_itn = info.use_itn if hasattr(info, "use_itn") else True
@@ -170,7 +187,8 @@ class ASREngine:
                 raise ValueError(f"未知的 engine_type: {info.engine_type!r}")
 
     def recognize(
-        self, audio_data: bytes, sample_rate: int = 16000
+        self, audio_data: bytes, sample_rate: int = 16000, *, hotwords: str = "",
+        adaptive_budget: bool = False,
     ) -> RecognitionResult:
         """
         識別一段音頻。
@@ -191,11 +209,31 @@ class ASREngine:
         samples = np.frombuffer(audio_data, dtype=np.float32)
         duration = len(samples) / sample_rate
 
-        stream = self._recognizer.create_stream()
-        stream.accept_waveform(sample_rate, samples)
-        self._recognizer.decode_stream(stream)
+        is_qwen = self._model_info is not None and self._model_info.engine_type == "qwen3_asr"
+        budget = None
+        if is_qwen and adaptive_budget:
+            from utils.config import QwenASRConfig
 
-        result = stream.result
+            configured = (self._qwen_config or QwenASRConfig()).max_new_tokens
+            candidate = max(96, int(duration * 16) + 32)
+            if candidate < configured:
+                budget = candidate
+
+        def decode(max_tokens: int | None):
+            stream = self._recognizer.create_stream()
+            if is_qwen and hotwords:
+                stream.set_option("hotwords", hotwords)
+            if max_tokens is not None:
+                stream.set_option("max_new_tokens", str(max_tokens))
+            stream.accept_waveform(sample_rate, samples)
+            self._recognizer.decode_stream(stream)
+            return stream.result
+
+        result = decode(budget)
+        # 上游回傳已去除語言前綴嘅 token。留餘量，避免模型撞上限時貼出半句。
+        if budget is not None and len(result.tokens or ()) >= budget - 16:
+            logger.info("Qwen 快捷鍵輸出接近 %d token，沿用設定上限重試", budget)
+            result = decode(None)
         text = result.text.strip()
         tokens = list(result.tokens) if result.tokens else []
         timestamps = list(result.timestamps) if result.timestamps else []
@@ -238,7 +276,7 @@ class ASREngine:
 
     @staticmethod
     def _check_file(path: Path) -> None:
-        if not path.exists():
+        if not path.is_file():
             raise FileNotFoundError(
                 f"模型文件不存在: {path}\n請確認模型已正確安裝到 {path.parent} 目錄"
             )

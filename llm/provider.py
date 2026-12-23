@@ -78,21 +78,15 @@ def _build_provider_info(
     Returns:
         ProviderInfo 實例，欄位缺失時返回 None
     """
-    try:
-        api_key = str(provider_dict.get("api_key", ""))
-        model = str(provider_dict.get("model", ""))
-
-        return ProviderInfo(
-            key=provider_key,
-            name=str(provider_dict.get("name", provider_key)),
-            api_url=str(provider_dict.get("api_url", "")),
-            api_key=api_key,
-            model=model,
-            enabled=bool(provider_dict.get("enabled", True)),
-        )
-    except (TypeError, ValueError) as err:
-        logger.warning("服務商 %s 配置解析失敗: %s", provider_key, err)
+    if not isinstance(provider_dict, dict):
         return None
+    if any(not isinstance(provider_dict.get(k, ""), str) for k in ("api_key", "model", "api_url")):
+        return None
+    return ProviderInfo(
+        key=provider_key, name=str(provider_dict.get("name", provider_key)),
+        api_url=provider_dict.get("api_url", ""), api_key=provider_dict.get("api_key", ""),
+        model=provider_dict.get("model", ""), enabled=provider_dict.get("enabled", True) is True,
+    )
 
 
 # ─── 公開 API ──────────────────────────────────────────────
@@ -142,7 +136,7 @@ def get_active_provider(config: Any) -> ProviderInfo | None:
 
     # 指定的 provider 不可用。偷偷改用別家 = 把逐字稿送去用戶沒選的地方（U14），
     # 所以只有在用戶明示開啟 allow_provider_failover 時才 fallback。
-    if not getattr(llm_config, "allow_provider_failover", False):
+    if getattr(llm_config, "allow_provider_failover", False) is not True:
         logger.warning(
             "活躍服務商 '%s' (%s) 未配置 API Key；未開啟跨服務商降級，不自動改用其他服務商",
             active_key,

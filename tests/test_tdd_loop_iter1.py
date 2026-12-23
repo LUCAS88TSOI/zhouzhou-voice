@@ -250,7 +250,7 @@ class TestBug2ProcessingGuardAtomic:
         process_release = threading.Event()
         call_lock = threading.Lock()
 
-        def fake_process_audio(audio_bytes, gen=None):
+        def fake_process_audio(audio_bytes, gen=None, *, released_at=None):
             with call_lock:
                 process_call_count[0] += 1
             # 讓 worker 阻塞一段時間，確保第二個 caller 的 guard 檢查能看到
@@ -300,7 +300,7 @@ class TestBug2ProcessingGuardAtomic:
 
         observed_is_processing = []
 
-        def fake_process(audio_bytes, gen=None):
+        def fake_process(audio_bytes, gen=None, *, released_at=None):
             # worker 開始運行時，_is_processing 必須已經是 True
             observed_is_processing.append(va._is_processing)
             va._is_processing = False
