@@ -4,7 +4,7 @@
 
 ## 開發環境設置
 
-需求：Windows 10/11 (64-bit)、Python 3.10+、FFmpeg（文件轉錄功能需要）。
+需求：Windows 10/11 (64-bit)、Python 3.12+、FFmpeg（文件轉錄功能需要）。
 
 ```bash
 # 1. 安裝依賴

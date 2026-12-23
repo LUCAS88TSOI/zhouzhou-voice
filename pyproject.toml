@@ -1,9 +1,9 @@
 [project]
 name = "zhouzhou-voice"
-version = "3.7"
+version = "3.9.10"
 description = "Windows 離線語音輸入工具（sherpa-onnx ASR + 可選 LLM 潤色）"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 license = "AGPL-3.0-or-later"
 license-files = ["LICENSE"]
 classifiers = [
@@ -13,8 +13,6 @@ classifiers = [
     "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
     "Operating System :: Microsoft :: Windows",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Topic :: Multimedia :: Sound/Audio :: Speech",
     "Natural Language :: Chinese (Traditional)",
