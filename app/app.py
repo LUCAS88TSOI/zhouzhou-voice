@@ -1,5 +1,5 @@
 """
-CC語音 - 應用主類
+州州語音 - 應用主類
 
 協調所有模組的啟動、運行和關閉。
 這是整個應用的中樞，按正確順序初始化各子系統，
@@ -132,7 +132,7 @@ class AsrOutcome:
 
 class VoiceApp:
     """
-    CC語音應用主類。
+    州州語音應用主類。
 
     職責：
     - 按正確順序初始化所有模組
@@ -278,6 +278,8 @@ class VoiceApp:
 
         # 伺服器模式：本機 OpenAI 兼容 ASR 接口（俾 Spokenly 調用）
         self._asr_server = None
+        # 實際載入的本機模型 key；設定的模型未安裝時會與設定值不同
+        self._active_asr_model = ""
 
     # ─── 公開屬性 ──────────────────────────────────────────
 
@@ -376,7 +378,7 @@ class VoiceApp:
         self._lifecycle.initialize()
         self._lifecycle.register_shutdown(self._on_shutdown_save_config)
 
-        logger.info("CC語音 v%s 正在啟動...", self._config.version)
+        logger.info("州州語音 v%s 正在啟動...", self._config.version)
 
         if self._config.server.is_lite:
             self._initialize_server_mode()
@@ -436,7 +438,8 @@ class VoiceApp:
         try:
             self._asr_server = ASRServer(
                 port=port, transcribe=self._server_transcribe,
-                model_name=self._config.asr.model,
+                model_name=self._active_asr_model or self._config.asr.model,
+                is_ready=lambda: (p := self._asr_process) is not None and (p.is_running or p.is_idle),
             )
             self._asr_server.start()
             self._lifecycle.register_shutdown(self._asr_server.stop)
@@ -465,7 +468,8 @@ class VoiceApp:
             text = self._text_processor.process(text)
         if self._hotword:
             text = self._hotword.correct(text)
-        logger.info("伺服器識別 (%.1fs): %s", duration, text)
+        logger.info("伺服器識別 (%.1fs): %d 字", duration, len(text))
+        logger.debug("伺服器識別結果: %s", text)
         return text
 
     def _restart_app(self) -> None:
@@ -627,6 +631,7 @@ class VoiceApp:
         # 嘗試從 model_catalog 取得文件名，否則用預設
         from core.model_catalog import get_model_info
         info = get_model_info(self._config.asr.model)
+        self._active_asr_model = self._config.asr.model
         model_filename = info.model_file if info else "model.onnx"
         tokens_filename = info.tokens_file if info else "tokens.txt"
 
@@ -644,6 +649,7 @@ class VoiceApp:
             installed = get_installed_models(_MODELS_BASE)
             if installed:
                 info = installed[0]
+                self._active_asr_model = info.key
                 model_dir = _MODELS_BASE / info.model_dir
                 model_file = model_dir / info.model_file
                 tokens_file = model_dir / info.tokens_file
@@ -872,7 +878,7 @@ class VoiceApp:
                 startup_msg = f"已啟動，按住 CapsLock 說話\n接口：{url}"
             else:
                 startup_msg = "已啟動，按住 CapsLock 說話"
-            tray.show_message("CC語音", startup_msg)
+            tray.show_message("州州語音", startup_msg)
 
             # 設定檔損壞已回退預設值 → 必須讓用戶知道，否則 API Key
             # 憑空消失卻毫無線索（R9）
@@ -995,6 +1001,8 @@ class VoiceApp:
             return
         try:
             import gui.mic_test_dialog as dlg_mod
+            if not self._config.setup_complete:
+                self._choose_first_model()
             backend = self._cloud_asr() or self._asr_process
             dlg = dlg_mod.MicTestDialog(self._recorder, backend, parent=None)
             dlg.exec()
@@ -1005,6 +1013,22 @@ class VoiceApp:
                 logger.info("首次麥克風測試完成")
         except Exception as err:
             logger.warning("麥克風測試對話框失敗: %s", err, exc_info=True)
+
+    def _choose_first_model(self) -> None:
+        """首次啟動：安裝包附帶兩個模型，各有取捨，由用戶揀。"""
+        from core.model_catalog import get_model_info
+        from PySide6.QtWidgets import QMessageBox
+
+        yue = get_model_info("sensevoice-yue-int8")
+        if self._config.asr.provider != "local" or not yue.is_installed(_MODELS_BASE / yue.model_dir):
+            return
+        box = QMessageBox(QMessageBox.Icon.Question, "州州語音", "你主要怎樣說話？")
+        box.setInformativeText("之後可在「設置」的「語音識別」更改。")
+        box.addButton("中英夾雜（有標點，建議）", QMessageBox.ButtonRole.AcceptRole)
+        yue_button = box.addButton("純廣東話（沒有標點）", QMessageBox.ButtonRole.ActionRole)
+        box.exec()
+        if box.clickedButton() is yue_button:
+            self._apply_config(replace(self._config, asr=replace(self._config.asr, model=yue.key)))
 
     # ─── 線程安全 GUI 更新 ────────────────────────────────
 
@@ -1704,7 +1728,7 @@ class VoiceApp:
                 return
 
             asr_raw_text = text  # 保存 ASR 原始結果
-            logger.info("ASR 原始結果: %s", text)
+            logger.debug("ASR 原始結果: %s", text)
 
             # ── 2. 文字後處理 ───────────────────────────────
             t = time.monotonic()
@@ -2034,7 +2058,8 @@ class VoiceApp:
                 logger.info("未識別到語音內容")
                 return AsrOutcome(**durations)
 
-            logger.info("ASR 識別: %s", response.text)
+            logger.info("ASR 識別: %d 字", len(response.text))
+            logger.debug("ASR 識別結果: %s", response.text)
             return AsrOutcome(text=response.text, **durations)
 
         except InterruptedError:
@@ -2612,7 +2637,7 @@ class VoiceApp:
             if self._is_transcribing:
                 logger.warning("轉錄進行中，拒絕新的轉錄請求")
                 if self._main_window:
-                    self._main_window._tray.show_message("CC語音", "轉錄進行中，請等待完成")
+                    self._main_window._tray.show_message("州州語音", "轉錄進行中，請等待完成")
                 return
             cloud_asr = self._cloud_asr()
             backend = cloud_asr or self._asr_process
@@ -2621,7 +2646,7 @@ class VoiceApp:
             ):
                 logger.warning("ASR 未就緒，無法轉錄文件")
                 if self._main_window:
-                    self._main_window._tray.show_message("CC語音", "ASR 模型未就緒，無法轉錄")
+                    self._main_window._tray.show_message("州州語音", "ASR 模型未就緒，無法轉錄")
                 self._invoke_gui("on_transcribe_batch_finished")
                 return
             # 同 claim 放喺同一臨界區，避免中斷剛 set 後被呢度 clear 吞掉。
@@ -2791,7 +2816,7 @@ class VoiceApp:
             if not self._apply_config_recreate_asr(new_config):
                 return  # 重建失敗，配置未變更
             if getattr(self, "_asr_server", None) is not None:
-                self._asr_server.set_model_name(new_config.asr.model)
+                self._asr_server.set_model_name(self._active_asr_model or new_config.asr.model)
 
         # 2. ASR 成功（或不需要重啟）→ 提交配置
         self._config = new_config
@@ -2972,7 +2997,7 @@ class VoiceApp:
 
         if self._main_window:
             tray = self._main_window._tray
-            tray.show_message("CC語音", f"角色已切換：{role_id}")
+            tray.show_message("州州語音", f"角色已切換：{role_id}")
 
     def _on_startup_toggle(self, enable: bool) -> None:
         """托盤選單切換開機自動啟動。"""
@@ -2983,7 +3008,7 @@ class VoiceApp:
 
         if self._main_window:
             tray = self._main_window._tray
-            tray.show_message("CC語音", f"開機自動啟動{status}")
+            tray.show_message("州州語音", f"開機自動啟動{status}")
 
     def _cleanup_gui(self) -> None:
         """清理 GUI 資源。"""
@@ -3019,7 +3044,7 @@ class VoiceApp:
         gui_ok = self._qt_app is not None
 
         logger.info(
-            "CC語音 v%s 啟動完成 | 快捷鍵=%s 閾值=%.2fs | "
+            "州州語音 v%s 啟動完成 | 快捷鍵=%s 閾值=%.2fs | "
             "錄音=%s ASR=%s 熱詞=%s LLM=%s GUI=%s",
             self._config.version, key_display, sc.threshold,
             "OK" if rec_ok else "NO",
@@ -3036,8 +3061,8 @@ def _show_crash_message(error: str) -> None:
         from utils.paths import LOG_DIR
         ctypes.windll.user32.MessageBoxW(
             None,
-            f"CC語音啟動失敗：\n{error}\n\n詳見日誌：{LOG_DIR}",
-            "CC語音 - 啟動錯誤",
+            f"州州語音啟動失敗：\n{error}\n\n詳見日誌：{LOG_DIR}",
+            "州州語音 - 啟動錯誤",
             0x10,  # MB_ICONERROR
         )
     except Exception:

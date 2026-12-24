@@ -48,7 +48,7 @@ echo.
     --windows-product-name="ZhouZhou Voice" ^
     --windows-file-version=%APP_VERSION%.0 ^
     --windows-product-version=%APP_VERSION%.0 ^
-    --windows-file-description="Offline Voice Input Tool" ^
+    --windows-file-description="Cantonese Voice Typing" ^
     --include-data-dir="%PROJECT_ROOT%\assets"=assets ^
     --include-data-files="%PROJECT_ROOT%\VERSION"=VERSION ^
     --include-package=app ^

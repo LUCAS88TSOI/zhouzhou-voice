@@ -71,7 +71,7 @@ zhouzhou-voice/
 │   └── rectify.py               # 糾錯歷史 RAG
 │
 ├── llm/
-│   ├── provider.py              # LLM 服務商配置與預設列表（9 家）
+│   ├── provider.py              # LLM 服務商配置與預設列表
 │   ├── client.py                # API 客戶端（OpenAI 兼容格式，urllib3 連線池，僅 HTTPS）
 │   ├── processor.py             # LLM 處理邏輯（流式輸出、停止控制）
 │   └── roles/                   # 角色配置（6 個內建角色）
@@ -122,7 +122,6 @@ zhouzhou-voice/
 │   └── icon.png
 │
 ├── docs/                        # 設計文檔
-│   ├── PRD.md
 │   └── ARCHITECTURE.md
 │
 └── build/

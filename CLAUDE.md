@@ -6,12 +6,11 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 專案說明
 
-**ZhouZhou Voice（州州語音）** — Windows 離線語音輸入工具。長按快捷鍵（預設 CapsLock）錄音 → sherpa-onnx ASR 識別 → 可選 LLM 潤色 → 自動貼上到當前應用。完全離線，支援自訂熱詞、批次檔案轉譯、系統托盤常駐。
+**ZhouZhou Voice（州州語音）** — Windows 語音輸入工具。長按快捷鍵（預設 CapsLock）錄音 → sherpa-onnx ASR 識別 → 可選 LLM 潤色 → 自動貼上到當前應用。預設在本機識別；雲端識別和 LLM 潤色為可選，會把音訊或文字傳到用戶所選服務商。支援自訂熱詞、批次檔案轉譯、系統托盤常駐。
 
 ## 開發規則
 
 - 所有溝通使用繁體中文
-- 修改代碼後必須追加 DEVLOG.md 記錄
 - Bug 修復前必須排查根因
 - 禁止 print 調試，統一用 logger
 - 所有 GUI 更新必須透過 `QMetaObject.invokeMethod()` 回主線程
@@ -21,13 +20,6 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   new_cfg = dataclasses.replace(cfg, llm=dataclasses.replace(cfg.llm, enabled=True))
   ```
 - 代碼精簡：能用一行不用三行，能刪冗餘方法就刪
-
-## 待辦清單
-
-- [docs/AUDIT-2026-08.md](docs/AUDIT-2026-08.md)：全面審查的 53 條發現與修復狀態（必修 R1–R15 已完成，UX 痛點 U1–U23 與優化 O1–O6 待辦）
-- [docs/PLAN-2026-08-23-thinking-params.md](docs/PLAN-2026-08-23-thinking-params.md)：思考深度設定 B+A 混合方案（避免出錯、確定生效）
-- [docs/PLAN-2026-11-12-server-mode.md](docs/PLAN-2026-11-12-server-mode.md)：伺服器模式（俾 Spokenly 調用本機 ASR）
-- 任務計劃一律存成專案內的 md 檔，不用 artifact
 
 ## 測試與驗證
 

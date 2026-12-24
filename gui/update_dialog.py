@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import threading
 import time
 import webbrowser
@@ -199,19 +200,21 @@ class UpdateDialog(QDialog):
 
         threading.Thread(
             target=self._download_worker,
-            args=(self._info.download_url, self._relay, self._cancel),
+            args=(self._info.download_url, self._info.sha256, self._relay, self._cancel),
             daemon=True,
             name="update-download",
         ).start()
 
     @staticmethod
     def _download_worker(
-        url: str, relay: _DownloadRelay, cancel: threading.Event,
+        url: str, sha256: str, relay: _DownloadRelay, cancel: threading.Event,
     ) -> None:
         """在 daemon thread 中下載 zip，透過 relay 回報進度。"""
         dest = APP_DATA_DIR / "_update_tmp.zip"
         ok, result = False, _CANCELLED
         try:
+            if len(sha256) != 64:
+                raise UpdateError("版本資料缺少校驗碼")
             APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
             http = urllib3.PoolManager(
                 num_pools=1, maxsize=1, retries=False,
@@ -223,12 +226,13 @@ class UpdateDialog(QDialog):
             if total < 1024:  # 小於 1KB 視為可疑
                 raise UpdateError(f"更新檔大小異常（{total} bytes）")
 
-            downloaded, last_report = 0, 0.0
+            downloaded, last_report, digest = 0, 0.0, hashlib.sha256()
             with open(dest, "wb") as f:
                 for chunk in resp.stream(65536):
                     if cancel.is_set():
                         break
                     f.write(chunk)
+                    digest.update(chunk)
                     downloaded += len(chunk)
                     if time.monotonic() - last_report >= 0.2:
                         last_report = time.monotonic()
@@ -237,6 +241,8 @@ class UpdateDialog(QDialog):
                             f"下載中... {downloaded / 1024 ** 2:.1f} / {total / 1024 ** 2:.0f} MB"
                         )
             if not cancel.is_set():
+                if digest.hexdigest() != sha256:
+                    raise UpdateError("更新檔校驗碼不符，已刪除")
                 ok, result = True, str(dest)
         except Exception as err:
             result = _friendly_error(err)

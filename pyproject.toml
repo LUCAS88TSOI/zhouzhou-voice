@@ -1,7 +1,7 @@
 [project]
 name = "zhouzhou-voice"
 version = "3.9.11"
-description = "Windows 離線語音輸入工具（sherpa-onnx ASR + 可選 LLM 潤色）"
+description = "Free, open-source Cantonese voice typing for Windows with a local speech-to-text API"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "AGPL-3.0-or-later"

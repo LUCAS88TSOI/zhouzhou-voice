@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
+import os
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Optional
@@ -46,18 +47,19 @@ _NOISY_LOGGERS = ("urllib3", "PySide6", "pynput", "httpx", "httpcore")
 
 def setup_logging(
     log_dir: Optional[str | Path] = None,
-    level: str = "INFO",
+    level: Optional[str] = None,
 ) -> None:
     """
     初始化日誌系統。應用啟動時調用一次。
 
     Args:
         log_dir: 日誌目錄路徑，預設為工作目錄下 logs/
-        level: 日誌等級 (DEBUG / INFO / WARNING / ERROR)
+        level: 日誌等級，預設讀環境變數 ZHOUZHOU_LOG_LEVEL，沒有則 INFO。
+            DEBUG 會把識別全文寫入日誌，只供排錯。
     """
     global _log_dir, _log_level, _initialized
 
-    _log_level = getattr(logging, level.upper(), logging.INFO)
+    _log_level = getattr(logging, (level or os.environ.get("ZHOUZHOU_LOG_LEVEL", "INFO")).upper(), logging.INFO)
 
     if log_dir is None:
         from utils.paths import LOG_DIR

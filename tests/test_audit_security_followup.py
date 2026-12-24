@@ -104,14 +104,14 @@ class TestReadFailureDoesNotDestroyConfig:
             json.dumps(data, ensure_ascii=False), encoding="utf-8",
         )
 
-        monkeypatch.setattr(ConfigManager, "READ_RETRY_DELAY", 0)
-        monkeypatch.setattr(
-            Path, "read_text",
-            lambda self, **kw: (_ for _ in ()).throw(OSError("被鎖住")),
-        )
-
-        ConfigManager.load()
-        monkeypatch.undo()
+        # 不可用 monkeypatch.undo()：會連 cfg_dir 的路徑替換一併撤銷
+        with monkeypatch.context() as m:
+            m.setattr(ConfigManager, "READ_RETRY_DELAY", 0)
+            m.setattr(
+                Path, "read_bytes",
+                lambda self, **kw: (_ for _ in ()).throw(OSError("被鎖住")),
+            )
+            ConfigManager.load()
 
         # 載入失敗後的 save 必須被拒絕，原檔保持完好
         ConfigManager.save(AppConfig())
@@ -123,14 +123,14 @@ class TestReadFailureDoesNotDestroyConfig:
     ) -> None:
         """讀不到內容時沒東西可隔離，不該產生空的 corrupt 檔。"""
         (cfg_dir / "config.json").write_text("whatever", encoding="utf-8")
-        monkeypatch.setattr(ConfigManager, "READ_RETRY_DELAY", 0)
-        monkeypatch.setattr(
-            Path, "read_text",
-            lambda self, **kw: (_ for _ in ()).throw(OSError("被鎖住")),
-        )
-
-        ConfigManager.load()
-        monkeypatch.undo()
+        # 不可用 monkeypatch.undo()：會連 cfg_dir 的路徑替換一併撤銷
+        with monkeypatch.context() as m:
+            m.setattr(ConfigManager, "READ_RETRY_DELAY", 0)
+            m.setattr(
+                Path, "read_bytes",
+                lambda self, **kw: (_ for _ in ()).throw(OSError("被鎖住")),
+            )
+            ConfigManager.load()
 
         assert not list(cfg_dir.glob("config.corrupt.*.json"))
 

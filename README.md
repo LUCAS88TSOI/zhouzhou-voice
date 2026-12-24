@@ -1,6 +1,6 @@
 # ZhouZhou Voice / 州州語音
 
-Voice typing for Windows 10 and 11. Hold CapsLock, speak, and release: your words appear in the app you are using. Speech recognition runs on your own PC.
+Free, open-source Cantonese voice typing for Windows 10 and 11. Hold CapsLock, speak, and release: your words appear in the app you are using. Speech recognition runs on your own PC by default.
 
 **[Download for Windows](https://github.com/LUCAS88TSOI/zhouzhou-voice-releases/releases/latest/download/zhouzhou-voice-latest-win64.zip)** (ZIP, about 400 MB) · [All versions](https://github.com/LUCAS88TSOI/zhouzhou-voice-releases/releases)
 
@@ -10,7 +10,9 @@ A small indicator shows that it is recording:
 
 ![Recording indicator](docs/images/recording.png)
 
-- Recognizes Cantonese, Mandarin, English, Japanese and Korean
+- Recognizes Cantonese, Mandarin, English, Japanese and Korean, including mixed Chinese and English
+- Writes Traditional Chinese by default
+- [Local speech-to-text API](#local-cantonese-speech-to-text-api) that other apps and AI agents can call
 - Custom hotwords for names and technical terms
 - Optional LLM polishing through an OpenAI-compatible API. When it is on, the recognized text is sent to the provider you set.
 - Optional cloud speech recognition through OpenRouter. It is off by default. When it is on, your audio is uploaded.
@@ -18,7 +20,7 @@ A small indicator shows that it is recording:
 
 ---
 
-Windows 語音輸入工具。按住 CapsLock 說話，鬆開即輸入文字，語音識別在本機執行。
+Windows 10／11 廣東話語音輸入工具，免費，原始碼公開。長按 CapsLock 說廣東話、普通話或英文，放開後文字即輸入到目前的程式。預設在本機識別，不需上網或登記帳號。舊名「CC語音」。
 
 ## 功能特色
 
@@ -27,6 +29,7 @@ Windows 語音輸入工具。按住 CapsLock 說話，鬆開即輸入文字，�
 - **自訂熱詞**：加入人名和專有名詞，提升識別準確率
 - **LLM 潤色**（可選）：把口語改成書面語。開啟後，識別出的文字會傳送到你設定的服務商
 - **文件轉錄**：拖放音訊或影片，輸出 SRT、TXT 或 JSON
+- **本機 API**：其他程式和 AI 助手可調用[本機語音識別接口](#local-cantonese-speech-to-text-api)
 
 ## 快速開始
 
@@ -48,6 +51,36 @@ Windows 如顯示安全提示，請看下方「常見問題」。
 
 ---
 
+## Local Cantonese speech-to-text API
+
+ZhouZhou Voice can serve its speech recognition model to other apps and AI agents on the same PC, through an OpenAI-compatible endpoint. The server is off by default.
+
+1. Open Settings and select the 語音識別 (speech recognition) tab.
+2. Under 伺服器模式 (server mode), select 開放本機語音識別接口.
+3. Save. The app restarts.
+
+```powershell
+curl.exe -F "file=@recording.wav" http://127.0.0.1:18765/v1/audio/transcriptions
+```
+
+The response is `{"text": "..."}`. Audio and video formats other than 16 kHz WAV are converted with FFmpeg, which the Windows download includes.
+
+| Endpoint | Result |
+|---|---|
+| `POST /v1/audio/transcriptions` | Transcribes the `file` field. `response_format` can be `json` or `text`. Other formats return 400. |
+| `GET /v1/models` | The model in use |
+| `GET /health` | 200 when the model is ready, 503 when it is not |
+
+- Not supported yet: SRT, timestamps, streaming, and the `model`, `language` and `prompt` fields.
+- The server accepts connections from this PC only and does not check the API key.
+- To use it in Spokenly, add an OpenAI Compatible provider with the URL `http://127.0.0.1:18765/v1` and any key.
+
+繁體中文：在「設置」的「語音識別」分頁勾選「開放本機語音識別接口」並儲存，其他程式便可使用本機的廣東話模型。可同時保留 CapsLock 語音輸入；勾選「精簡模式」則只提供接口。
+
+AI agents: see [AGENTS.md](AGENTS.md).
+
+---
+
 ## 開發環境設置
 
 ### 系統需求
@@ -65,7 +98,7 @@ pip install -r requirements.txt
 ### 下載 ASR 模型
 
 將 SenseVoice int8 模型放到 `models/sensevoice/`：
-- `model.onnx` — SenseVoice int8 量化模型（約 229MB）
+- `model.onnx` — SenseVoice int8 量化模型（約 229MB）。下載包內的檔名是 `model.int8.onnx`，請改名
 - `tokens.txt` — 字典文件
 
 模型來源：[sherpa-onnx SenseVoice 模型](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)
@@ -92,15 +125,14 @@ start.bat
 build\build.bat
 ```
 
-打包完成後輸出在 `dist\main.dist\`，需要手動複製模型文件（build.bat 會自動處理）。
+打包完成後輸出在 `dist\main.dist\`，build.bat 會自動複製模型文件。
 
 ### 打包結果
 
 | 項目 | 數值 |
 |------|------|
 | exe 大小 | ~25 MB |
-| dist 資料夾（含模型） | ~370 MB |
-| dist 資料夾（不含模型） | ~140 MB |
+| dist 資料夾（含兩個 SenseVoice 模型） | ~740 MB |
 | 編譯器 | MinGW64 gcc 14.2（Nuitka 自動下載） |
 
 ---
@@ -127,7 +159,7 @@ zhouzhou-voice/
 │   └── text_processor.py   # 文字後處理（標點、空格、繁體）
 │
 ├── hotword/
-│   ├── defaults/           # 預設熱詞文件（首次安裝自動複製）
+│   ├── defaults/           # 預設熱詞文件（只在原始碼執行時自動複製）
 │   │   ├── hot.txt         # 廣東話預設熱詞（~130 個）
 │   │   ├── hot-rule.txt    # 預設替換規則
 │   │   └── hot-rectify.txt # 糾錯歷史範本
@@ -138,7 +170,7 @@ zhouzhou-voice/
 │
 ├── llm/
 │   ├── builtin_key.py      # 內建金鑰佔位（免費額度已停用，需自行配置 API Key）
-│   ├── provider.py         # LLM 服務商配置（9 家）
+│   ├── provider.py         # LLM 服務商配置
 │   ├── client.py           # OpenAI 兼容 API 客戶端
 │   ├── processor.py        # LLM 處理 + 串流輸出
 │   └── roles/              # 角色定義
@@ -198,7 +230,7 @@ zhouzhou-voice/
 首次啟動自動生成預設配置。可在托盤右鍵 → 設置 中修改：
 
 - **快捷鍵** — 預設 CapsLock，可改為其他鍵
-- **LLM 服務商** — 預設關閉，可選 OpenAI / DeepSeek / SiliconFlow 等 9 家
+- **LLM 服務商** — 預設關閉，可選 OpenAI、Google、SiliconFlow、OpenRouter 或自定義服務，需自備 API Key
 - **輸出選項** — 繁體/簡體、標點保留、自動換行等
 
 ---
@@ -217,27 +249,19 @@ zhouzhou-voice/
 
 ## 常見問題
 
-### Windows 提示「無法辨識應用程式」或被防毒軟體阻擋怎麼辦？
+### Windows 顯示安全警告，或防毒軟件隔離檔案怎麼辦？
 
-本程式以 Nuitka 打包，沒有購買代碼簽名憑證，Windows SmartScreen 或 Defender 可能在首次執行時提示警告。這是所有未簽名開源程式的共同情況，程式本身不含任何惡意代碼。
+程式沒有代碼簽名，SmartScreen 會在首次執行時顯示警告。
 
-**SmartScreen 藍色提示（「Windows 已保護您的電腦」）：**
-1. 點擊「更多資訊」
-2. 點擊「仍要執行」
-
-**Windows Defender 隔離（exe 被自動移除）：**
-1. 打開「Windows 安全性」→「病毒與威脅防護」→「保護歷程記錄」
-2. 找到被隔離的 `zhouzhou-voice.exe`，點擊「動作」→「允許在裝置上執行」
-3. 重新解壓縮 ZIP，再次啟動程式
-
-**若仍有問題：**
-在 Windows 安全性 → 病毒與威脅防護設定 → 排除項目，將 `zhouzhou-voice.exe` 加入排除清單。
+1. 只從[發佈頁](https://github.com/LUCAS88TSOI/zhouzhou-voice-releases/releases/latest)下載，並核對頁面列出的 SHA-256：`certutil -hashfile zhouzhou-voice-latest-win64.zip SHA256`
+2. 確認一致後，點擊「更多資訊」→「仍要執行」。
+3. 檔案被隔離時，不要關閉防毒軟件，也不要加入排除清單。請到 [Issues](https://github.com/LUCAS88TSOI/zhouzhou-voice/issues) 回報版本號和偵測名稱。
 
 ---
 
 ## 贊助支持
 
-州州語音免費開源、完全離線，由業餘時間維護更新。如果佢幫到你，歡迎用 PayMe 請我飲杯咖啡 ☕，畀啲動力我繼續做落去 🙏
+州州語音免費開源，由業餘時間維護更新。如果佢幫到你，歡迎用 PayMe 請我飲杯咖啡 ☕，畀啲動力我繼續做落去 🙏
 
 <a href="https://payme.hsbc/289b982f31514bdfafa7d3e597aa1ab2"><img src="assets/payme-qr.jpg" alt="PayMe 贊助 QR Code — Lucas Tsoi" width="240"></a>
 
@@ -245,17 +269,10 @@ zhouzhou-voice/
 
 ---
 
-## AI 助手開發
+## AI 助手
 
-如果你使用 Claude Code 或其他 AI 助手開發此專案，請讓 AI 先閱讀根目錄的 `CLAUDE.md`。
-
-該文件包含：
-- 專案定位與技術棧
-- 初始化順序與語音處理資料流
-- 關鍵文件路徑與架構決策
-- 已知問題與開發規則
-
-AI 讀完 `CLAUDE.md` 後即可理解專案，再配合 `docs/ARCHITECTURE.md` 深入系統設計。
+- 使用或設定程式：[`AGENTS.md`](AGENTS.md)
+- 開發：[`CLAUDE.md`](CLAUDE.md) 和 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 
 ---
 
@@ -266,6 +283,7 @@ AI 讀完 `CLAUDE.md` 後即可理解專案，再配合 `docs/ARCHITECTURE.md` �
 | `README.md` | 你正在看的這個 — 快速上手 |
 | `CHANGELOG.md` | 版本更新日誌 |
 | `CONTRIBUTING.md` | 貢獻指南（開發設置、測試、規範） |
+| `AGENTS.md` | AI 助手使用及開發指引（英文） |
 | `CLAUDE.md` | 專案總覽（架構、資料流、開發規則） |
 | `docs/ARCHITECTURE.md` | 系統架構（模組設計、數據流） |
 | `requirements.txt` | Python 依賴清單 |

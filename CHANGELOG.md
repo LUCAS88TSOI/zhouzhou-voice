@@ -2,6 +2,23 @@
 
 最新版本在最前。打包好的 Windows 版下載見 **[Releases](https://github.com/LUCAS88TSOI/zhouzhou-voice-releases/releases)**。
 
+## [3.9.12] - 2026-12-24 — 私隱及本機 API
+
+### 安全
+- API Key 改為加密保存，只有同一 Windows 用戶能解開。舊設定檔和備份會自動轉換。換電腦或退回舊版時需要重新輸入。
+- 識別內容不再寫入日誌。
+- 自動更新會核對安裝檔的 SHA-256，不符便拒絕安裝。
+- 本機 API 拒絕不是以本機名稱發出的請求。
+### 變更
+- 程式名稱統一為「州州語音 ZhouZhou Voice」，舊名「CC語音」。
+- 首次啟動可選擇中英夾雜或純廣東話模型。
+- 本機 API 收到不支援的 `response_format` 時回 400，以前會照回純文字。
+### 新增
+- 本機 API 加入 `/health`，並回報實際使用的模型。
+### 修復
+- 設定檔以 UTF-8 BOM 或 UTF-16 儲存時不能讀取。
+- 更新提示的「跳過此版本」和「稍後提醒」重開程式後失效。
+
 ## [3.9.11] - 2026-12-23 — 修復自動更新
 
 v3.9.10 或更早版本不能自動更新，請[手動下載](https://github.com/LUCAS88TSOI/zhouzhou-voice-releases/releases/latest)一次，解壓到新資料夾後執行。設定不會遺失（[議題 6](https://github.com/LUCAS88TSOI/zhouzhou-voice/issues/6)）。

@@ -5,7 +5,9 @@
 只綁 127.0.0.1，唔驗證 Key（本機用）。
 
     POST /v1/audio/transcriptions  multipart(file, response_format?) → {"text": ...}
+        response_format 只支援 json、text，其他回 400（不可靜默回錯格式）
     GET  /v1/models                → {"object": "list", "data": [{"id": <model>}]}
+    GET  /health                   → 200 {"status": "ok", ...}；模型未就緒回 503
 
 用法：
     srv = ASRServer(port=18765, transcribe=fn, model_name="sensevoice")
@@ -29,6 +31,7 @@ from pathlib import Path
 import numpy as np
 
 from utils.logger import get_logger
+from utils.paths import APP_VERSION
 
 logger = get_logger("asr_server")
 
@@ -36,6 +39,8 @@ SAMPLE_RATE = 16000
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 _TRANSCRIBE_PATHS = ("/v1/audio/transcriptions", "/audio/transcriptions")
 _MODELS_PATHS = ("/v1/models", "/models")
+_RESPONSE_FORMATS = ("json", "text")
+_LOCAL_HOSTS = {"127.0.0.1", "localhost"}
 
 
 # ─── 音頻解碼 ──────────────────────────────────────────────
@@ -98,9 +103,11 @@ class ASRServer:
 
     def __init__(
         self, port: int, transcribe: Callable[[bytes], str], model_name: str,
+        is_ready: Callable[[], bool] = lambda: True,
     ) -> None:
         self._transcribe = transcribe
         self._model_name = model_name
+        self._is_ready = is_ready
         self._httpd = ThreadingHTTPServer((self.host, port), self._make_handler())
         self._httpd.daemon_threads = True
         self._thread: threading.Thread | None = None
@@ -146,8 +153,24 @@ class ASRServer:
             def _error(self, code: int, message: str) -> None:
                 self._json(code, {"error": {"message": message, "type": "invalid_request_error"}})
 
+            def _host_ok(self) -> bool:
+                """網頁可用 DNS rebinding 把自己的網域指向 127.0.0.1，所以要核對 Host。"""
+                host = self.headers.get("Host")
+                if host is None or host.rsplit(":", 1)[0].lower() in _LOCAL_HOSTS:
+                    return True
+                self._error(403, "Host is not allowed")
+                return False
+
             def do_GET(self) -> None:  # noqa: N802
-                if self.path.rstrip("/") in _MODELS_PATHS:
+                if not self._host_ok():
+                    return
+                if self.path.rstrip("/") == "/health":
+                    ready = server._is_ready()
+                    self._json(200 if ready else 503, {
+                        "status": "ok" if ready else "model_not_ready",
+                        "model": server._model_name, "version": APP_VERSION,
+                    })
+                elif self.path.rstrip("/") in _MODELS_PATHS:
                     self._json(200, {"object": "list", "data": [
                         {"id": server._model_name, "object": "model", "owned_by": "zhouzhou-voice"},
                     ]})
@@ -155,6 +178,8 @@ class ASRServer:
                     self._error(404, "Not found")
 
             def do_POST(self) -> None:  # noqa: N802
+                if not self._host_ok():
+                    return
                 if self.path.split("?")[0].rstrip("/") not in _TRANSCRIBE_PATHS:
                     self._error(404, "Not found")
                     return
@@ -177,6 +202,13 @@ class ASRServer:
                 if not audio:
                     self._error(400, "Missing 'file' field")
                     return
+                fmt = (fields.get("response_format") or b"json").decode("utf-8", "replace").strip()
+                if fmt not in _RESPONSE_FORMATS:
+                    self._error(400, f"Unsupported response_format '{fmt}'. Supported: json, text")
+                    return
+                if not server._is_ready():
+                    self._json(503, {"error": {"message": "Speech model is not ready", "type": "server_error"}})
+                    return
                 try:
                     text = server._transcribe(decode_audio(audio))
                 except ValueError as err:
@@ -186,7 +218,6 @@ class ASRServer:
                     logger.error("伺服器識別失敗: %s", err, exc_info=True)
                     self._json(500, {"error": {"message": str(err), "type": "server_error"}})
                     return
-                fmt = (fields.get("response_format") or b"json").decode("utf-8", "replace")
                 if fmt == "text":
                     self._send(200, text.encode("utf-8"), "text/plain; charset=utf-8")
                 else:

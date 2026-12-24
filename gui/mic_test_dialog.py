@@ -293,7 +293,7 @@ class MicTestDialog(QDialog):
         self._result.setText(f"識別結果：{text}")
         self._act_btn.setText("下一步")
         self._act_btn.setEnabled(True)
-        logger.info("ASR 測試: %s", text)
+        logger.info("ASR 測試: %d 字", len(text))
 
     # ── 結果摘要 ──
 

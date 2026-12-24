@@ -13,7 +13,14 @@ API Key 會透過三條路徑洩漏進 `%APPDATA%\\zhouzhou-voice\\logs\\app.log
 
 from __future__ import annotations
 
+import base64
+import ctypes
+import json
 import re
+import sys
+from collections.abc import Callable
+from ctypes import wintypes
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 REDACTED = "[REDACTED]"
@@ -58,3 +65,75 @@ def safe_url(url: str) -> str:
         netloc = netloc.rsplit("@", 1)[-1]
 
     return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
+# ─── 設定檔金鑰加密（Windows DPAPI，只有同一 Windows 用戶能解開）────
+
+_PREFIX = "dpapi:"
+# 直接對文字做，損壞或截斷的設定檔也能處理
+_KEY_FIELD_RE = re.compile(r'("api_key"\s*:\s*)"((?:[^"\\]|\\.)*)("|\\?\Z)')
+
+
+class _Blob(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("data", ctypes.POINTER(ctypes.c_char))]
+
+
+def _dpapi(func: str, data: bytes) -> bytes:
+    if sys.platform != "win32":
+        raise OSError("DPAPI 只支援 Windows")
+    source = _Blob(len(data), ctypes.cast(ctypes.create_string_buffer(data, len(data)), ctypes.POINTER(ctypes.c_char)))
+    target = _Blob()
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    # 0x1 = CRYPTPROTECT_UI_FORBIDDEN，不彈系統視窗
+    if not getattr(crypt32, func)(ctypes.byref(source), None, None, None, None, 0x1, ctypes.byref(target)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(target.data, target.size)
+    finally:
+        local_free = ctypes.WinDLL("kernel32").LocalFree
+        local_free.argtypes = [ctypes.c_void_p]
+        local_free(ctypes.cast(target.data, ctypes.c_void_p))
+
+
+def protect(secret: str) -> str:
+    """加密金鑰；空字串和已加密的值原樣返回。"""
+    if not secret or secret.startswith(_PREFIX):
+        return secret
+    return _PREFIX + base64.b64encode(_dpapi("CryptProtectData", secret.encode("utf-8"))).decode("ascii")
+
+
+def reveal(value: str) -> str:
+    """解密 protect() 的結果；明文原樣返回。無法解密時拋 OSError 或 ValueError。"""
+    if not value.startswith(_PREFIX):
+        return value
+    return _dpapi("CryptUnprotectData", base64.b64decode(value[len(_PREFIX):], validate=True)).decode("utf-8")
+
+
+def protect_json_text(text: str) -> str:
+    """加密 JSON 文字內所有 api_key 欄位，其餘內容不變。"""
+    def replace(match: re.Match[str]) -> str:
+        try:
+            secret = json.loads(f'"{match[2]}"')
+        except ValueError:
+            secret = match[2]
+        return f'{match[1]}"{protect(secret)}{match[3]}' if secret else match[0]
+
+    return _KEY_FIELD_RE.sub(replace, text)
+
+
+def reveal_keys(data: Any, on_error: Callable[[Exception], None]) -> Any:
+    """解密巢狀設定內所有 api_key。解不開的清空，由 on_error 記錄。"""
+    if isinstance(data, list):
+        return [reveal_keys(item, on_error) for item in data]
+    if not isinstance(data, dict):
+        return data
+    result = {}
+    for name, value in data.items():
+        if name == "api_key" and isinstance(value, str):
+            try:
+                value = reveal(value)
+            except (OSError, ValueError) as err:
+                on_error(err)
+                value = ""
+        result[name] = reveal_keys(value, on_error)
+    return result

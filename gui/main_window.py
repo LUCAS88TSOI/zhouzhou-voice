@@ -1,5 +1,5 @@
 """
-CC語音 - 主視窗
+州州語音 - 主視窗
 
 提供主應用視窗，內含兩個頁面（QStackedWidget）：
   - 頁面 0（語音頁）：狀態列、識別結果、進度條、版本號
@@ -112,7 +112,7 @@ _SETTINGS_STYLESHEET = (
 
 class MainWindow(QMainWindow):
     """
-    CC語音主視窗。
+    州州語音主視窗。
 
     功能：
     - 語音頁：頂部狀態列 + ⚙ 按鈕、中央結果區、轉錄進度條、版本號
@@ -243,7 +243,7 @@ class MainWindow(QMainWindow):
     def notify_warning(self, message: str) -> None:
         """彈出托盤警告通知（潤色失敗等需用戶察覺的情況，唔好靜默）。"""
         if self._tray is not None:
-            self._tray.show_message("CC語音", message)
+            self._tray.show_message("州州語音", message)
         logger.warning("用戶提示: %s", message)
 
     def _sync_indicator_state(self, status: str, prev: str = "") -> None:
@@ -452,7 +452,7 @@ class MainWindow(QMainWindow):
     def _navigate_to_settings(self) -> None:
         """切換到設定頁。錄音/識別/LLM 進行中時拒絕。"""
         if self._current_status in _BUSY_STATUSES:
-            self._tray.show_message("CC語音", "請等待目前操作完成再開啟設置")
+            self._tray.show_message("州州語音", "請等待目前操作完成再開啟設置")
             logger.warning("狀態 %s 下拒絕開啟設定頁", self._current_status)
             return
 
@@ -515,7 +515,7 @@ class MainWindow(QMainWindow):
             self._navigate_to_voice()
         except Exception as err:
             logger.error("儲存設定失敗: %s", err, exc_info=True)
-            self._tray.show_message("CC語音", f"儲存失敗：{err}")
+            self._tray.show_message("州州語音", f"儲存失敗：{err}")
 
     def _on_mic_test(self) -> None:
         """從設定頁觸發麥克風測試。"""
@@ -526,7 +526,7 @@ class MainWindow(QMainWindow):
 
     def _setup_window(self) -> None:
         """設定視窗基本屬性：標題、大小、圖標、居中。"""
-        self.setWindowTitle("CC語音")
+        self.setWindowTitle("州州語音")
         self.setMinimumSize(780, 560)
         saved = self._window_settings.value("mainWindow/size", QSize(840, 780))
         size = saved if isinstance(saved, QSize) and saved.isValid() else QSize(840, 780)
@@ -805,7 +805,7 @@ class MainWindow(QMainWindow):
     def _navigate_to_transcribe(self) -> None:
         """切換到文件轉錄頁。錄音/識別/LLM 進行中時拒絕。"""
         if self._current_status in _BUSY_STATUSES:
-            self._tray.show_message("CC語音", "請等待目前操作完成再開啟文件轉錄")
+            self._tray.show_message("州州語音", "請等待目前操作完成再開啟文件轉錄")
             logger.warning("狀態 %s 下拒絕開啟轉錄頁", self._current_status)
             return
         self._stack.setCurrentIndex(_PAGE_TRANSCRIBE)
@@ -1011,7 +1011,7 @@ class MainWindow(QMainWindow):
 
         if self.isMinimized():
             self.hide()
-            self._tray.show_message("CC語音", "已最小化到系統托盤")
+            self._tray.show_message("州州語音", "已最小化到系統托盤")
             logger.debug("視窗最小化到托盤")
 
     def closeEvent(self, event: QCloseEvent) -> None:
@@ -1025,7 +1025,7 @@ class MainWindow(QMainWindow):
 
         event.ignore()
         self.hide()
-        self._tray.show_message("CC語音", "已隱藏到系統托盤，雙擊圖標顯示")
+        self._tray.show_message("州州語音", "已隱藏到系統托盤，雙擊圖標顯示")
         logger.debug("視窗隱藏到托盤（關閉按鈕）")
 
     def resizeEvent(self, event: QResizeEvent) -> None:

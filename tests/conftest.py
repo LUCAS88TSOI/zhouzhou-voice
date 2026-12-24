@@ -1,6 +1,14 @@
 """全域測試安全網。"""
 
+import os
+import tempfile
+
 import pytest
+
+# 必須在載入任何程式模組之前執行：設定、歷史、日誌路徑都由用戶資料夾推算。
+# 曾有測試用 monkeypatch.undo() 連路徑替換一併撤銷，把預設值寫進用戶真正的設定檔。
+_TEST_HOME = tempfile.TemporaryDirectory(prefix="zhouzhou-test-", ignore_cleanup_errors=True)
+os.environ["USERPROFILE"] = _TEST_HOME.name
 
 
 @pytest.fixture(autouse=True)

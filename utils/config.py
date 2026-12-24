@@ -25,6 +25,7 @@ from typing import Any, Dict, Optional
 
 from utils.logger import get_logger
 from utils.paths import APP_VERSION
+from utils.secrets import protect_json_text, reveal_keys
 
 logger = get_logger("config")
 
@@ -49,6 +50,18 @@ def _safe_float(val: object, default: float, minimum: float = 0.0) -> float:
         return max(minimum, parsed) if math.isfinite(parsed) else default
     except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _parse_bool(val: object) -> bool:
+    """字串 "false"、"0" 等不可當成開啟（bool("false") 是 True）。"""
+    return val.strip().lower() in ("true", "1", "yes", "on") if isinstance(val, str) else bool(val)
+
+
+def _decode_config(raw: bytes) -> str:
+    """設定檔位元組 → 文字。兼容 PowerShell 5.1 寫出的 UTF-8 BOM 和 UTF-16。"""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16")
+    return raw.decode("utf-8-sig")
 
 
 def parse_extra_params(text: str) -> dict:
@@ -184,7 +197,7 @@ class OpenRouterASRConfig:
 @dataclass(frozen=True)
 class ASRConfig:
     """語音識別配置"""
-    model: str = "nemo-parakeet-tdt-0.6b-v2-int8"
+    model: str = "sensevoice-small-int8"  # 安裝包附帶；中英夾雜有標點
     language: str = "auto"
     qwen: QwenASRConfig = field(default_factory=QwenASRConfig)
     provider: str = "local"
@@ -391,8 +404,8 @@ class ServerConfig:
         return self.enabled and self.lite
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "enabled", bool(self.enabled))
-        object.__setattr__(self, "lite", bool(self.lite))
+        object.__setattr__(self, "enabled", _parse_bool(self.enabled))
+        object.__setattr__(self, "lite", _parse_bool(self.lite))
         port = _safe_int(self.port, 18765, 0)
         object.__setattr__(self, "port", port if 1024 <= port <= 65535 else 18765)
 
@@ -452,6 +465,8 @@ def _config_section(cls: type, raw: Any):
         factory = item.default_factory
         if item.name in values and is_dataclass(factory):
             values[item.name] = _config_section(factory, values[item.name])
+        elif item.type == "bool" and isinstance(values.get(item.name), str):
+            values[item.name] = _parse_bool(values[item.name])
     if cls is LLMConfig and "providers" in values:
         overrides = values.pop("providers")
         if isinstance(overrides, dict):
@@ -465,7 +480,12 @@ def _dict_to_config(data: Dict[str, Any]) -> AppConfig:
         for item in fields(AppConfig)
         if item.name in data and is_dataclass(item.default_factory)
     }
-    return AppConfig(setup_complete=data.get("setup_complete", False), **sections)
+    return AppConfig(
+        setup_complete=_parse_bool(data.get("setup_complete", False)),
+        skipped_update_version=str(data.get("skipped_update_version") or ""),
+        update_remind_after=_safe_float(data.get("update_remind_after", 0.0), 0.0),
+        **sections,
+    )
 
 
 def _config_to_dict(config: AppConfig) -> Dict[str, Any]:
@@ -520,7 +540,7 @@ class ConfigManager:
     READ_RETRIES = 3
     READ_RETRY_DELAY = 0.2
 
-    # 只保留最近幾份損壞備份：每份都含明文 API Key，不能無限累積
+    # 只保留最近幾份損壞備份：每份都含用戶設定，不能無限累積
     MAX_QUARANTINE_FILES = 3
 
     # load() 是否因損壞而回退到預設值（供 UI 提示用戶）
@@ -548,7 +568,7 @@ class ConfigManager:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         target = cls.CONFIG_DIR / f"config.corrupt.{stamp}.json"
         try:
-            target.write_text(raw, encoding="utf-8")
+            target.write_text(cls._protect(raw), encoding="utf-8")
             cls._quarantine_path = str(target)
             logger.error("配置檔損壞，原檔已備份至: %s", target)
         except OSError as err:
@@ -557,9 +577,55 @@ class ConfigManager:
 
         cls._prune_quarantine()
 
+    @staticmethod
+    def _protect(text: str) -> str:
+        """加密文字內的金鑰。加密服務失敗時保留明文，避免用戶遺失金鑰。"""
+        try:
+            return protect_json_text(text)
+        except OSError as err:
+            logger.warning("金鑰加密失敗，暫以明文保存: %s", err)
+            return text
+
+    @classmethod
+    def _parse(cls, raw: str) -> AppConfig:
+        return _dict_to_config(reveal_keys(
+            json.loads(raw),
+            lambda err: logger.error("金鑰無法解密，請重新輸入（換了電腦或 Windows 用戶）: %s", type(err).__name__),
+        ))
+
+    @classmethod
+    def _write_atomic(cls, target: Path, payload: str) -> None:
+        """先寫同目錄臨時檔再置換；中途失敗時原檔不變。"""
+        tmp_fd, tmp_path = tempfile.mkstemp(prefix=".config_", suffix=".tmp", dir=str(cls.CONFIG_DIR))
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, str(target))
+        except Exception:
+            Path(tmp_path).unlink(missing_ok=True)
+            raise
+
+    @classmethod
+    def _encrypt_existing_files(cls) -> None:
+        """把舊版留下的明文金鑰（設定檔、備份、隔離檔）改為加密。"""
+        for path in (cls.CONFIG_FILE, Path(str(cls.CONFIG_FILE) + ".bak"),
+                     *cls.CONFIG_DIR.glob("config.corrupt.*.json")):
+            try:
+                text = _decode_config(path.read_bytes())
+                protected = cls._protect(text)
+                if protected != text:
+                    cls._write_atomic(path, protected)
+                    logger.info("已加密舊檔內的金鑰: %s", path.name)
+            except FileNotFoundError:
+                continue
+            except (OSError, UnicodeDecodeError) as err:
+                logger.warning("加密舊檔失敗 %s: %s", path.name, type(err).__name__)
+
     @classmethod
     def _prune_quarantine(cls) -> None:
-        """只保留最近 MAX_QUARANTINE_FILES 份隔離檔（每份都含明文 API Key）。"""
+        """只保留最近 MAX_QUARANTINE_FILES 份隔離檔。"""
         try:
             files = sorted(
                 cls.CONFIG_DIR.glob("config.corrupt.*.json"),
@@ -574,7 +640,7 @@ class ConfigManager:
 
     @classmethod
     def cleanup_temp_files(cls) -> None:
-        """清掉上次被硬殺時殘留的 .config_*.tmp（內含明文 API Key）。"""
+        """清掉上次被硬殺時殘留的 .config_*.tmp。"""
         try:
             for tmp in cls.CONFIG_DIR.glob(".config_*.tmp"):
                 tmp.unlink(missing_ok=True)
@@ -608,10 +674,12 @@ class ConfigManager:
         # 讀取層失敗（防毒即時掃描 / OneDrive / 備份軟體短暫鎖檔）多數係暫時性，
         # 重試幾次先當真。讀唔到 ≠ 內容壞咗，兩者必須分開處理（否則會用預設值
         # 覆蓋掉其實完好無損的 config.json，API Key 真係冇咗）。
-        raw: str | None = None
+        cls._encrypt_existing_files()
+
+        data: bytes | None = None
         for attempt in range(cls.READ_RETRIES):
             try:
-                raw = cls.CONFIG_FILE.read_text(encoding="utf-8")
+                data = cls.CONFIG_FILE.read_bytes()
                 break
             except OSError as err:
                 logger.warning(
@@ -620,7 +688,7 @@ class ConfigManager:
                 )
                 time.sleep(cls.READ_RETRY_DELAY)
 
-        if raw is None:
+        if data is None:
             # 完全讀唔到 → 唔隔離（冇嘢可隔離）、唔重置、更加唔准寫回去，
             # 只以預設值撐住本次執行，等下次啟動再試。
             logger.error("配置文件無法讀取，本次執行以預設值運行且不會寫入設定檔")
@@ -629,9 +697,10 @@ class ConfigManager:
             cls._disk_trusted = False
             return AppConfig()
 
+        raw = data.decode("utf-8", "replace")
         try:
-            data = json.loads(raw)
-            config = _dict_to_config(data)
+            raw = _decode_config(data)
+            config = cls._parse(raw)
             logger.info("配置載入成功: %s", cls.CONFIG_FILE)
             return config
         except (json.JSONDecodeError, TypeError, ValueError, AttributeError) as err:
@@ -657,7 +726,7 @@ class ConfigManager:
         if not backup.exists():
             return None
         try:
-            return _dict_to_config(json.loads(backup.read_text(encoding="utf-8")))
+            return cls._parse(_decode_config(backup.read_bytes()))
         except (json.JSONDecodeError, TypeError, ValueError, AttributeError, OSError) as err:
             logger.error("備份配置解析失敗: %s", err)
             return None
@@ -683,33 +752,17 @@ class ConfigManager:
 
         cls.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         data = _config_to_dict(config)
-        payload = json.dumps(data, ensure_ascii=False, indent=2)
+        payload = cls._protect(json.dumps(data, ensure_ascii=False, indent=2))
 
-        tmp_fd, tmp_path = tempfile.mkstemp(
-            prefix=".config_", suffix=".tmp", dir=str(cls.CONFIG_DIR)
-        )
-        try:
-            with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-                f.write(payload)
-                f.flush()
-                os.fsync(f.fileno())
-            # 置換前保留上次良好副本（容錯：備份失敗不影響主流程，但記 log 以便排查）
-            # 本次載入失敗時「不」滾動 .bak——那份可能是唯一還留著 API Key 的副本，
-            # 一旦被預設值蓋掉就永久遺失。
-            if cls.CONFIG_FILE.exists() and cls._disk_trusted:
-                try:
-                    shutil.copy2(str(cls.CONFIG_FILE), str(cls.CONFIG_FILE) + ".bak")
-                except Exception as bak_err:
-                    logger.warning("備份舊 config 失敗（不影響保存）: %s", bak_err)
-            os.replace(tmp_path, str(cls.CONFIG_FILE))  # 同卷原子置換
-        except Exception:
-            # 失敗則清掉臨時檔；原 config.json 因尚未 replace 而保持不變
+        # 置換前保留上次良好副本（容錯：備份失敗不影響主流程，但記 log 以便排查）
+        # 本次載入失敗時「不」滾動 .bak——那份可能是唯一還留著 API Key 的副本，
+        # 一旦被預設值蓋掉就永久遺失。
+        if cls.CONFIG_FILE.exists() and cls._disk_trusted:
             try:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-            except Exception as cleanup_err:
-                logger.warning("清理臨時 config 檔失敗: %s", cleanup_err)
-            raise
+                shutil.copy2(str(cls.CONFIG_FILE), str(cls.CONFIG_FILE) + ".bak")
+            except Exception as bak_err:
+                logger.warning("備份舊 config 失敗（不影響保存）: %s", bak_err)
+        cls._write_atomic(cls.CONFIG_FILE, payload)
         # 寫入成功 → 磁碟上已是完整可信的內容，之後的 save 可正常滾動 .bak
         cls._disk_trusted = True
         logger.info("配置已保存: %s", cls.CONFIG_FILE)

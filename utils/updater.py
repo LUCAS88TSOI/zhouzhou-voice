@@ -55,6 +55,7 @@ class UpdateInfo:
     remote_version: str          # 遠端版本號，如 "3.1"
     release_notes: tuple[str, ...]  # 更新說明（繁中，不可變）
     download_url: str            # 下載連結
+    sha256: str = ""             # 安裝檔校驗碼；缺少時拒絕自動更新
 
 
 def is_trusted_download_url(url: str) -> bool:
@@ -137,6 +138,7 @@ def _fetch_thread(relay: _UpdateRelay) -> None:
             remote_version=remote,
             release_notes=notes,
             download_url=dl_url,
+            sha256=str(data.get("sha256", "")).lower(),
         )
         logger.debug(
             "版本檢查完成: remote=%s local=%s available=%s",

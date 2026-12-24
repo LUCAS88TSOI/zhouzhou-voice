@@ -14,6 +14,7 @@ Bug B (gui/update_dialog.py): Packaged updater aborts on GitHub 302 redirect.
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import sys
@@ -241,7 +242,7 @@ class TestBugBUpdaterHTTP302Redirect:
         with patch("gui.update_dialog.urllib3.PoolManager", return_value=mock_http), \
              patch("gui.update_dialog.APP_DATA_DIR", Path("/tmp/_test_update")):
             UpdateDialog._download_worker(
-                "https://github.com/repo/releases/download/v1/file.zip",
+                "https://github.com/repo/releases/download/v1/file.zip", hashlib.sha256(b"data").hexdigest(),
                 relay,
                 cancel,
             )
@@ -275,7 +276,7 @@ class TestBugBUpdaterHTTP302Redirect:
         with patch("gui.update_dialog.urllib3.PoolManager", return_value=mock_http), \
              patch("gui.update_dialog.APP_DATA_DIR", Path("/tmp/_test_update")):
             UpdateDialog._download_worker(
-                "https://objects.githubusercontent.com/direct.zip",
+                "https://objects.githubusercontent.com/direct.zip", hashlib.sha256(b"data").hexdigest(),
                 relay,
                 cancel,
             )
@@ -307,7 +308,7 @@ class TestBugBUpdaterHTTP302Redirect:
         with patch("gui.update_dialog.urllib3.PoolManager", return_value=mock_http), \
              patch("gui.update_dialog.APP_DATA_DIR", Path("/tmp/_test_update")):
             UpdateDialog._download_worker(
-                "https://github.com/repo/releases/download/v1/file.zip",
+                "https://github.com/repo/releases/download/v1/file.zip", hashlib.sha256(b"data").hexdigest(),
                 relay,
                 cancel,
             )
@@ -338,7 +339,7 @@ class TestBugBUpdaterHTTP302Redirect:
         with patch("gui.update_dialog.urllib3.PoolManager", return_value=mock_http), \
              patch("gui.update_dialog.APP_DATA_DIR", Path("/tmp/_test_update")):
             UpdateDialog._download_worker(
-                "https://github.com/repo/releases/download/v1/file.zip",
+                "https://github.com/repo/releases/download/v1/file.zip", hashlib.sha256(b"data").hexdigest(),
                 relay,
                 cancel,
             )

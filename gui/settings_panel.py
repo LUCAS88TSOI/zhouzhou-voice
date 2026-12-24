@@ -1,5 +1,5 @@
 """
-CC語音 - 設定面板（可嵌入 Widget）
+州州語音 - 設定面板（可嵌入 Widget）
 
 SettingsPanel 是 SettingsDialog 的無框版本，可直接嵌入到任何父 Widget。
 不依賴 QDialog，不含 OK/Cancel 按鈕列。
@@ -779,11 +779,11 @@ class SettingsPanel(QWidget):
         page = QWidget()
         layout = QVBoxLayout(page)
 
-        title = QLabel(f"CC語音 v{self._config.version}", styleSheet='font-size: 18px; font-weight: bold;')
+        title = QLabel(f"州州語音 v{self._config.version}", styleSheet='font-size: 18px; font-weight: bold;')
         layout.addWidget(title)
 
         desc = QLabel(
-            "Windows 離線語音輸入工具\n"
+            "Windows 廣東話語音輸入工具，預設本機識別\n"
             "按住快捷鍵說話，鬆開即輸入文字到任意應用程式。"
         )
         desc.setWordWrap(True)

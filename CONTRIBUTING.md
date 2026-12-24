@@ -11,7 +11,7 @@
 pip install -r requirements.txt
 
 # 2. 下載 ASR 模型（model.onnx 不入 repo，太大）
-#    放到 models/sensevoice/：model.onnx + tokens.txt
+#    放到 models/sensevoice/：model.onnx（下載包內叫 model.int8.onnx）+ tokens.txt
 #    來源見 README「下載 ASR 模型」
 
 # 3. 開發啟動
@@ -59,6 +59,6 @@ QT_QPA_PLATFORM=offscreen pytest
 
 ## 回報問題
 
-開 Issue 時請附上：重現步驟、預期 vs 實際行為、`%APPDATA%\zhouzhou-voice\logs\app.log` 相關片段（**記得先移除任何 API Key 等敏感資料**）、OS 與 Python 版本。
+開 Issue 時請附上：重現步驟、預期 vs 實際行為、`%APPDATA%\zhouzhou-voice\logs\` 內當日日誌的相關片段（**先移除 API Key 和你說過的內容**，舊版日誌會記錄識別全文）、OS 與 Python 版本。
 
 感謝你的貢獻！🎙️

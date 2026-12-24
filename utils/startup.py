@@ -43,7 +43,7 @@ def is_startup_enabled() -> bool:
     檢查是否已註冊開機啟動。
 
     Returns:
-        True 如果註冊表中有 CC語音 的啟動項
+        True 如果註冊表中有 州州語音 的啟動項
     """
     try:
         with winreg.OpenKey(

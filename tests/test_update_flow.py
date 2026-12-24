@@ -7,6 +7,7 @@ objects.githubusercontent.com，所以 GitHub 換了檔案主機也全部通過�
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import subprocess
 import threading
 import time
@@ -23,6 +24,7 @@ import utils.update_installer as installer
 from utils.updater import UpdateInfo, is_trusted_download_url
 
 _CHUNK = b"x" * 65536
+_SHA256 = hashlib.sha256(_CHUNK * 100).hexdigest()
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -80,8 +82,8 @@ def dialog(monkeypatch, tmp_path, server):
         staticmethod(lambda path, _relay, _cancel: prepared.append(path)),
     )
 
-    def start(path: str):
-        d = mod.UpdateDialog(UpdateInfo(True, "9.9.9", (), server + path))
+    def start(path: str, sha256: str = _SHA256):
+        d = mod.UpdateDialog(UpdateInfo(True, "9.9.9", (), server + path, sha256))
         d._on_update_clicked()
         return d
 
@@ -130,6 +132,16 @@ def test_success_moves_on_to_prepare(dialog) -> None:
     _d = start("/ok")
     wait(lambda: prepared)
     assert Path(prepared[0]).stat().st_size == len(_CHUNK) * 100
+
+
+@pytest.mark.parametrize("sha256, expected", [("0" * 64, "校驗碼不符"), ("", "缺少校驗碼")])
+def test_wrong_or_missing_checksum_is_rejected(dialog, tmp_path, sha256, expected) -> None:
+    start, wait, prepared = dialog
+    d = start("/ok", sha256)
+    wait(lambda: d._btn_update.text() == "重試")
+    assert expected in d._status.text()
+    assert not prepared
+    assert not list(tmp_path.glob("*.zip"))
 
 
 @pytest.mark.parametrize("action", ["cancel", "esc", "skip", "close"])
