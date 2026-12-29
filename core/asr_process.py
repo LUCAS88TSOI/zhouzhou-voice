@@ -378,8 +378,8 @@ class ASRProcess:
         if process.is_alive():
             try:
                 self._queue_in.put(None)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("無法傳送 ASR 停止訊號，繼續等待子進程退出（%s）", type(exc).__name__)
 
         # 2. 等待優雅退出
         process.join(timeout=5)

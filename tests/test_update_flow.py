@@ -51,7 +51,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if self.path == "/slow":
                     time.sleep(0.05)
         except OSError:
-            pass
+            pass  # 測試取消下載時，用戶端可能先行關閉連線。
 
 
 @pytest.fixture(scope="module")

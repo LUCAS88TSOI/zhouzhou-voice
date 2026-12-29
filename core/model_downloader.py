@@ -106,8 +106,8 @@ def download_and_extract(
         if archive.exists():
             try:
                 archive.unlink()
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.debug("無法刪除模型暫存壓縮檔（%s）", type(exc).__name__)
 
 
 def download_multi_files(

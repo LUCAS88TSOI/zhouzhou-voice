@@ -68,7 +68,7 @@ def test_fetch_models_empty_after_filter_raises(monkeypatch):
         mf.fetch_models(_prov())
         assert False, "應拋 RuntimeError"
     except RuntimeError:
-        pass
+        pass  # 清單只有嵌入模型，預期找不到可用的聊天模型。
 
 
 def test_fetch_models_missing_key_raises():

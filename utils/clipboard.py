@@ -526,8 +526,8 @@ class ClipboardManager:
                         if _GetForegroundWindow() != before_hwnd:
                             logger.warning("擷取期間焦點視窗已變更，放棄讀取以免讀到其他應用的內容")
                             break
-                    except OSError:
-                        pass
+                    except OSError as exc:
+                        logger.debug("擷取選取文字期間無法核對焦點視窗（%s）", type(exc).__name__)
                 text = cls.get_text()
                 if text and text.strip():
                     selected = text

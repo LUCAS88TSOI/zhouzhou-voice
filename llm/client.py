@@ -371,8 +371,8 @@ class LLMClient:
                 # 內容。必須 close() 確保連線唔會被重用。
                 try:
                     response.close()
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("無法關閉串流回應（%s）", type(exc).__name__)
 
     def chat_sync(self, messages: list[dict[str, str]]) -> str:
         """
