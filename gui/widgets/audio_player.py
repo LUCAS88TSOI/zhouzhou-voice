@@ -74,8 +74,8 @@ class AudioPlayerWidget(QWidget):
         if self._temp_file and self._temp_file.exists():
             try:
                 self._temp_file.unlink()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("載入音訊前無法刪除舊暫存檔（%s）", type(exc).__name__)
 
         # 寫入新的臨時文件
         fd, path = tempfile.mkstemp(suffix=".wav")
@@ -143,6 +143,6 @@ class AudioPlayerWidget(QWidget):
         if self._temp_file and self._temp_file.exists():
             try:
                 self._temp_file.unlink()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("清理播放器時無法刪除暫存檔（%s）", type(exc).__name__)
             self._temp_file = None

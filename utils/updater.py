@@ -84,8 +84,8 @@ def _is_newer(remote: str, local: str) -> bool:
     try:
         from packaging.version import Version  # type: ignore[import-untyped]
         return Version(remote) > Version(local)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("版本解析失敗，改用數字段落比較（%s）", type(exc).__name__)
 
     # Fallback: 按 "." 分割後逐段比較整數
     def _to_tuple(v: str) -> tuple[int, ...]:

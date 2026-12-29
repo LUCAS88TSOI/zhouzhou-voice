@@ -343,7 +343,7 @@ class VoiceApp:
                 self._wait_loop()
 
         except SystemExit:
-            pass
+            pass  # Qt 事件循環正常結束，由 finally 統一清理資源。
         except Exception as err:
             logger.error("應用運行異常: %s", err, exc_info=True)
             _show_crash_message(str(err))
@@ -3065,5 +3065,5 @@ def _show_crash_message(error: str) -> None:
             "州州語音 - 啟動錯誤",
             0x10,  # MB_ICONERROR
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("無法顯示啟動錯誤對話框（%s）", type(exc).__name__)

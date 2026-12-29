@@ -132,7 +132,7 @@ def test_file_transcriber_bad_extension_emits_terminal_progress():
         try:
             os.unlink(path)
         except OSError:
-            pass
+            pass  # 暫存檔盡力清理，避免掩蓋轉錄測試的結果。
 
 
 # ─── P3: 狀態語義拆分 ─────────────────────────────────────

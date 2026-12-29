@@ -270,7 +270,7 @@ class TestBug2ProcessingGuardAtomic:
             try:
                 gate.wait()
             except threading.BrokenBarrierError:
-                pass
+                pass  # 同步只為放大競態，逾時仍回傳原本的錄音結果。
             return original_stop
 
         va._recorder.stop_recording = gated_stop

@@ -359,7 +359,7 @@ class TestBugCWarningsCrossThreadContamination:
                     try:
                         barrier.wait()
                     except threading.BrokenBarrierError:
-                        pass
+                        pass  # 同步逾時仍執行請求，以檢查各自的警告清單。
                     import llm.client as mod
                     orig_pool = mod._POOL_MANAGER
                     try:
@@ -522,7 +522,7 @@ class TestBugETranscribingLockSymmetric:
             try:
                 gate.wait()
             except threading.BrokenBarrierError:
-                pass
+                pass  # 同步只為放大競態，逾時仍執行拖放回呼。
             va._on_files_dropped(["fake.mp3"])
 
         t1 = threading.Thread(target=caller)

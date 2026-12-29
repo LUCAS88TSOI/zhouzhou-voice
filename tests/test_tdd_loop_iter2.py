@@ -206,7 +206,7 @@ class TestBug4SpawnWorkerStartFailure:
             try:
                 va._spawn_worker(lambda: None, name="will-fail")
             except RuntimeError:
-                pass
+                pass  # 刻意讓執行緒啟動失敗，接著檢查是否已從清單移除。
             # 關鍵檢查：registry 不該留殭屍 thread
             with va._active_workers_lock:
                 names = [t.name for t in va._active_workers]
@@ -253,7 +253,7 @@ class TestBug4SpawnWorkerStartFailure:
         try:
             va._on_files_dropped(["fake.mp3"])
         except RuntimeError:
-            pass
+            pass  # 模擬啟動失敗，接著檢查轉錄旗標是否復原。
 
         assert va._is_transcribing is False, (
             "_spawn_worker 失敗後 _is_transcribing 必須 reset"
